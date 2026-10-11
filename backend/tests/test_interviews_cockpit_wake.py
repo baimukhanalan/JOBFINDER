@@ -77,3 +77,15 @@ def test_ask_and_confirm_sidecars(tmp_path, monkeypatch):
     assert cw.confirmed_yes(k) is True
     cw.record_confirm(k, "no")
     assert cw.confirmed_yes(k) is False                                       # overwrite
+
+
+def test_prepped_debounce_marker(tmp_path, monkeypatch):
+    """A «Буду» press marks the собес prepped; repeats see it → one prep, not many."""
+    from backend.interviews import cockpit_wake as cw
+    monkeypatch.setattr(cw, "_CONFIRMS", str(tmp_path / "confirms.json"))
+    k = "77:2026-10-12"
+    assert cw.already_prepped(k) is False
+    cw.mark_prepped(k)
+    assert cw.already_prepped(k) is True          # repeat tap will be debounced
+    # a different собес is independent
+    assert cw.already_prepped("88:2026-10-12") is False

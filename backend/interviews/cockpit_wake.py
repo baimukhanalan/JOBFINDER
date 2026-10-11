@@ -156,6 +156,24 @@ def confirmed_yes(key: str) -> bool:
     return (_load(_CONFIRMS).get(key) or {}).get("answer") == "yes"
 
 
+def already_prepped(key: str) -> bool:
+    """True once a «Буду» press for this собес has already triggered preparation — so repeated taps
+    (the owner pressing 4×) are ONE prep, not four."""
+    return bool((_load(_CONFIRMS).get(key) or {}).get("prepped"))
+
+
+def mark_prepped(key: str) -> None:
+    """Atomically flag this собес as prep-triggered (set BEFORE running prep so a concurrent repeat
+    tap sees it and skips). Keeps the existing answer/ts."""
+    d = _load(_CONFIRMS)
+    rec = d.get(key) or {}
+    rec["prepped"] = True
+    rec.setdefault("answer", "yes")
+    rec["prepped_ts"] = datetime.now(timezone.utc).isoformat()
+    d[key] = rec
+    _save(_CONFIRMS, d)
+
+
 # --------------------------------------------------------------------------------- Mac wake bridge
 def _ssh(args: list[str], timeout: int = 40) -> tuple[bool, str]:
     try:
@@ -212,16 +230,46 @@ def _stage(iv: dict) -> dict:
         return {"error": str(e)}
 
 
+# The dedicated, controllable Chrome the Cockpit uses for the call window (own profile + loopback
+# debug port) — MUST match the native app so «Подключиться» focuses the same window. Opening the
+# same profile again just reuses/focuses it (no duplicate instance).
+_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+_CHROME_PROFILE = "$HOME/Library/NativelyCockpit/chrome"
+
+
+def _prep_now(iv: dict) -> dict:
+    """ACTUALLY prepare the Mac now (not just stage): stage the manifest + open Natively + open the
+    dedicated Chrome right on the Zoom room. So a «Буду» confirm really prepares — the owner saw
+    «готовит» but nothing opened because the old path only staged next.json. Guarded; never raises."""
+    out: dict = {"stage": None, "open": None, "url": None}
+    try:
+        from backend.interviews import cockpit_prep
+        manifest, pack = cockpit_prep.build_manifest(iv["mailbox"], iv_row=iv)
+        out["stage"] = cockpit_prep.stage_to_mac(manifest, pack.resume_path)
+        url = pack.join_url or pack.booking_url or getattr(cockpit_prep, "COCKPIT_URL", "")
+        out["url"] = url
+        cmd = ('open -a Natively >/dev/null 2>&1; '
+               f'"{_CHROME}" --user-data-dir="{_CHROME_PROFILE}" --remote-debugging-port=9222 '
+               f'--no-first-run --no-default-browser-check "{url}" >/dev/null 2>&1 & disown; '
+               'echo prep_now_ok')
+        out["open"] = _ssh(["sh", "-lc", cmd], timeout=40)
+    except Exception as e:
+        logger.warning("cockpit_wake: _prep_now failed for %s: %s", iv.get("mailbox"), e)
+        out["error"] = str(e)
+    return out
+
+
 def wake_and_prep(iv: dict, now: datetime | None = None) -> dict:
-    """On a confirmation: wake/keep-awake the Mac for the собес time + stage the candidate. Guarded."""
+    """On a confirmation: wake/keep-awake the Mac for the собес time AND actually prepare it now
+    (open Natively + Chrome on the Zoom room). Guarded."""
     now = now or datetime.now(timezone.utc)
-    result = {"wake": None, "stage": None}
+    result = {"wake": None, "prep": None}
     start = iv.get("start_ts")
     if start is not None:
         result["wake"] = wake_mac(now, start)
-    result["stage"] = _stage(iv)
-    logger.info("cockpit_wake: wake_and_prep iid=%s wake=%s stage=%s",
-                iv.get("id"), result["wake"], result["stage"])
+    result["prep"] = _prep_now(iv)
+    logger.info("cockpit_wake: wake_and_prep iid=%s wake=%s prep=%s",
+                iv.get("id"), result["wake"], result["prep"])
     return result
 
 
@@ -281,9 +329,16 @@ def handle_callback(action: str, iid: int, *, chat_id: int | None = None,
     key = confirm_key(iv) if iv else f"{iid}:"
     record_confirm(key, action)
     if action == "yes":
-        out["notice"] = "Готовлю мак и Natively к собесу ✅"
-        if iv:
-            out["wake_prep"] = wake_and_prep(iv)
+        # DEBOUNCE: repeated «Буду» taps (owner pressing 4×) = ONE prep. Set the prepped flag BEFORE
+        # running so a concurrent repeat sees it and skips; an already-prepped собес just re-acks.
+        if already_prepped(key):
+            out["notice"] = "Уже готовлю к собесу ✅ (повторное нажатие учтено как одно)"
+            out["debounced"] = True
+        else:
+            mark_prepped(key)
+            out["notice"] = "Готовлю мак и Natively к собесу ✅"
+            if iv:
+                out["wake_prep"] = wake_and_prep(iv)
     else:
         out["notice"] = "Понял, за маком Алана не проводишь ❌"
     # best-effort UX: pop the button toast + a short message

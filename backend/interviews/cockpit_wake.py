@@ -195,15 +195,34 @@ def _sudo_pmset_ok() -> bool:
     return ok
 
 
+# Energy-saving wake daemon (owner 2026-10-12, cockpit/mac/wake/): a one-time root LaunchDaemon that
+# watches this trigger file and arms a real `pmset schedule wake` — so the server arms wake-from-sleep
+# with NO per-call sudo, and the Mac sleeps normally and only wakes ~6 min before a собес.
+_WAKE_TRIGGER = "/Library/Application Support/Cockpit/next_wake"
+_WAKE_DAEMON_PLIST = "/Library/LaunchDaemons/kz.systeam.cockpit.wake.plist"
+
+
+def _wake_daemon_present() -> bool:
+    ok, _ = _ssh(["test", "-e", _WAKE_DAEMON_PLIST], timeout=25)
+    return ok
+
+
 def wake_mac(now: datetime, start_ts: datetime) -> dict:
-    """Schedule a real wake-from-sleep (pmset, if sudo-enabled) else hold the Mac awake across the
-    собес window (caffeinate). Returns {mechanism, ok, mac_online, detail}. Never raises."""
+    """Arm a real wake-from-sleep for the собес, preferring the ENERGY-SAVING daemon (no sudo, Mac
+    sleeps until ~6 min before), else sudoers-pmset, else hold awake (caffeinate — can't wake a
+    sleeping Mac). Returns {mechanism, ok, mac_online, detail}. Never raises."""
     out = {"mechanism": None, "ok": False, "mac_online": False, "detail": ""}
     if not _mac_online():
         out["detail"] = "mac offline"
         return out
     out["mac_online"] = True
-    if _sudo_pmset_ok():
+    wake_epoch = int(start_ts.timestamp()) - WAKE_LEAD_MIN * 60
+    if _wake_daemon_present():
+        # drop the epoch → the root daemon (WatchPaths) arms `pmset schedule wake` itself. No sudo.
+        out["mechanism"] = "daemon"
+        cmd = f"printf %s {wake_epoch} > '{_WAKE_TRIGGER}' && echo armed {wake_epoch}"
+        out["ok"], out["detail"] = _ssh(["sh", "-lc", cmd], timeout=30)
+    elif _sudo_pmset_ok():
         out["mechanism"] = "pmset"
         delta = pmset_wake_delta_secs(now, start_ts)
         # compute the absolute LOCAL wake time ON the Mac (tz-agnostic) then schedule it

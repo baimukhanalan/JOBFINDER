@@ -35,7 +35,12 @@ from backend.tools import mail_db
 # The distinguishing signal is the SUBJECT ("virtual hiring event" / "hiring event")
 # from a Teleperformance icims sender. Kept narrow so ordinary TP/icims application
 # mail (confirmations, assessment invites) is never swept in.
-_SUBJECT_RE = re.compile(r"(virtual\s+hiring\s+event|hiring\s+event)", re.I)
+_SUBJECT_RE = re.compile(
+    r"(virtual\s+hiring\s+event|hiring\s+event"
+    # TP et al. now blast «Virtual Recruiting Office/Event» invites — same mass Zoom-room hiring
+    # event, different wording. Catch those + a bare «recruiting event». The SENDER gate keeps this
+    # BPO-only, so a 1:1 «Recruiter Screen/Call/interview» from a real company stays in the «Собес» pool.
+    r"|virtual\s+recruiting\s+(?:office|event)|recruiting\s+event)", re.I)
 # Broadened 2026-09-24: the «Hiring Event» subject is the strong signal — capture the invite from
 # ANY mass-hiring BPO that runs virtual hiring events (was TP/icims-only, so a fresh TTEC/ModernHire
 # «Virtual Hiring Event» invite never showed on the board). Subject-gated so it can't false-positive
@@ -57,7 +62,9 @@ _MATCH_SQL = (
     "     OR from_email ILIKE '%gainwell%' OR from_email ILIKE '%maximus%' "
     "     OR from_email ILIKE '%kellyservices%' OR from_email ILIKE '%mykelly%' "
     "     OR from_email ILIKE '%kelly.com%') "
-    "AND (subject ILIKE '%virtual hiring event%' OR subject ILIKE '%hiring event%')"
+    "AND (subject ILIKE '%virtual hiring event%' OR subject ILIKE '%hiring event%' "
+    "     OR subject ILIKE '%virtual recruiting office%' OR subject ILIKE '%virtual recruiting event%' "
+    "     OR subject ILIKE '%recruiting event%')"
 )
 
 # icims click-tracking link shape (redirects to the real Zoom room).

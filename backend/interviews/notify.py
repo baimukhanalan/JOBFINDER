@@ -207,12 +207,20 @@ def poll_updates() -> int:
         cb = upd.get("callback_query")
         if cb:
             try:
-                from backend.interviews import cockpit_wake
-                parsed = cockpit_wake.parse_callback_data((cb.get("data") or ""))
-                if parsed:
-                    cb_chat = ((cb.get("message") or {}).get("chat") or {}).get("id")
-                    cockpit_wake.handle_callback(parsed[0], parsed[1], chat_id=cb_chat,
-                                                 callback_query_id=cb.get("id"))
+                data = cb.get("data") or ""
+                cb_chat = ((cb.get("message") or {}).get("chat") or {}).get("id")
+                # Cockpit PLAN buttons (cp:*): choose evening time / cancel / confirm — handled FIRST.
+                from backend.interviews import cockpit_plan
+                plan_parsed = cockpit_plan.parse_callback_data(data)
+                if plan_parsed:
+                    cockpit_plan.handle_plan_callback(plan_parsed[0], plan_parsed[1], chat_id=cb_chat,
+                                                      callback_query_id=cb.get("id"))
+                else:
+                    from backend.interviews import cockpit_wake
+                    parsed = cockpit_wake.parse_callback_data(data)
+                    if parsed:
+                        cockpit_wake.handle_callback(parsed[0], parsed[1], chat_id=cb_chat,
+                                                     callback_query_id=cb.get("id"))
             except Exception as e:
                 logger.warning("poll_updates: callback handling failed: %s", type(e).__name__)
             continue

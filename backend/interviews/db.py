@@ -647,6 +647,15 @@ def interview_by_id(iid: int) -> dict | None:
         return dict(row) if row else None
 
 
+def cancel_interview(iid: int) -> bool:
+    """Cancel ONE собес by id (status='cancelled'). The mailbox then re-enters the free pool (it is
+    no longer «handled»). Used by the Cockpit plan «Отменить» button. Returns whether a row flipped."""
+    with mail_db._cur(dict_rows=False) as cur:
+        cur.execute("UPDATE iv_interviews SET status='cancelled' WHERE id=%s AND status<>'cancelled'",
+                    (iid,))
+        return cur.rowcount > 0
+
+
 def mark_interview_done(iid: int, done: bool = True) -> None:
     """Toggle a собес «проведено» (`done_at` = now / NULL). Set by the interviewer (or an admin
     read-through) after the собес happened — it then leaves «предстоящие» and collapses into the

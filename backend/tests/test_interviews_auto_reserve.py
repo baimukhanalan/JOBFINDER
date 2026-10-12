@@ -81,7 +81,7 @@ def seeded(monkeypatch):
             mailbox=f"test_iv_ar_{i}@takhet.com", responsible_id=rid, start_ts=None, end_ts=None,
             company="Acme", jobid=str(i), thread_key="t", source_message_hash=f"h{i}")))
     monkeypatch.setattr(ar, "RESPONSIBLE_ID", rid)
-    monkeypatch.setattr(ar, "_pick_fresh_pool_mailbox", lambda: None)   # don't pull real pool rows
+    monkeypatch.setattr(ar, "_pick_fresh_pool_mailbox", lambda *a, **k: None)  # don't pull real pool rows
     monkeypatch.setattr(ar, "_STATE", "/tmp/_ar_state_test.json")
     monkeypatch.setattr(ar, "_MANUAL", "/tmp/_ar_manual_test.json")
     yield rid, ids

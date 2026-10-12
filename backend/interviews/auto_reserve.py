@@ -1,7 +1,7 @@
 """ISOLATED daily auto-assign + evening-slot reservation for ONE interviewer (Alan Bai, id 1035).
 
-The owner's directive: every day around 20:00 (±1.5h, i.e. the 18:30–21:30 evening window in the
-interviewer's own tz) Alan should have interviews QUEUED and TIMED, with zero manual clicking, so the
+The owner's directive: every evening in the 20:00–22:00 window (the interviewer's own tz, «с 8 до 10»,
+30-min grid, packed back-to-back) Alan should have interviews QUEUED and TIMED, with zero manual clicking, so the
 «Interview Cockpit» prep engine + the human just show up. This module is the reliable DB core of that:
 
   1. ASSIGN  — keep Alan supplied: if his unscheduled queue is low, auto-own ONE fresh pool interview
@@ -40,13 +40,18 @@ except Exception:  # pragma: no cover - hiring_events must import, but never bre
     _he = None
 
 RESPONSIBLE_ID = int(os.environ.get("AUTO_RESERVE_RESPONSIBLE_ID", "1035"))  # Alan Bai
-DEFAULT_TZ = "Europe/Berlin"
-# evening window around 20:00 ±1.5h, 30-min grid, ordered by proximity to 20:00 below.
-WINDOW_START_MIN = 18 * 60 + 30      # 18:30
-WINDOW_END_MIN = 21 * 60 + 30        # 21:30
-SLOT_STEP_MIN = 30
+DEFAULT_TZ = "Asia/Almaty"           # owner is in Almaty (was Europe/Berlin → собесы landed 23:00–00:30 local)
+# evening window 20:00–22:00 in the interviewer's own tz (owner: «с 8 до 10»), 30-min grid.
+WINDOW_START_MIN = 20 * 60           # 20:00
+WINDOW_END_MIN = 22 * 60             # 22:00
+SLOT_STEP_MIN = 30                   # owner can take собесы 30 min apart → pack an evening (see _slot_order)
 TARGET_MIN = 20 * 60                 # 20:00
 ASSIGN_PER_DAY = int(os.environ.get("AUTO_RESERVE_ASSIGN_PER_DAY", "1"))
+# Regular platform собесы (kind=interview) go to Alan by PRIORITY regardless of gender (owner
+# 2026-10-12: other interviewers are frozen, Alan takes every platform собес by priority). The
+# «только мужчины» restriction applies ONLY to mass hiring / события найма — see hiring_events.
+# Override with AUTO_RESERVE_GENDER=male to force male-only here too.
+AUTO_RESERVE_GENDER = os.environ.get("AUTO_RESERVE_GENDER", "") or None
 _STATE = os.path.join(os.path.dirname(__file__), "..", "data", "auto_reserve_state.json")
 _MANUAL = os.path.join(os.path.dirname(__file__), "..", "data", "auto_reserve_manual.json")
 
@@ -61,9 +66,10 @@ def _resp_tz(rid: int) -> ZoneInfo:
 
 
 def _slot_order() -> list[int]:
-    """Minutes-of-day for the evening grid, ordered by closeness to 20:00 (20:00, 19:30, 20:30, …)."""
-    mins = list(range(WINDOW_START_MIN, WINDOW_END_MIN + 1, SLOT_STEP_MIN))
-    return sorted(mins, key=lambda m: (abs(m - TARGET_MIN), m))
+    """Minutes-of-day for the evening grid, EARLIEST-first (20:00, 20:30, …, 22:00). Combined with the
+    day-major candidate_slots this PACKS one evening back-to-back (the owner can take собесы 30 min
+    apart) before overflowing onto the next day."""
+    return list(range(WINDOW_START_MIN, WINDOW_END_MIN + 1, SLOT_STEP_MIN))
 
 
 def candidate_slots(tz: ZoneInfo, *, days: int = 14, start_offset: int = 1,
@@ -160,10 +166,11 @@ def _suppress_notifications(iid: int) -> None:
                     "reminded_15=TRUE, reminded_5=TRUE WHERE id=%s", (iid,))
 
 
-def _pick_fresh_pool_mailbox() -> str | None:
-    """A pool interview to hand Alan — prefer one whose résumé is still on disk (prep can load it)."""
+def _pick_fresh_pool_mailbox(gender: str | None = None) -> str | None:
+    """A pool interview to hand Alan — prefer one whose résumé is still on disk (prep can load it).
+    `gender` ('male'|'female'|None) filters the pool (owner: «пока только мужчины»)."""
     try:
-        rows = pool.unallocated(limit=300, include_expired=False)
+        rows = pool.unallocated(limit=300, include_expired=False, gender=gender)
     except Exception:
         return None
     if not rows:
@@ -191,7 +198,7 @@ def run(dry_run: bool = True, notify: bool = False, now: datetime | None = None)
     elif len(unsched) >= max(ASSIGN_PER_DAY * 3, 3):
         result["skipped_assign"] = f"queue not low ({len(unsched)} unscheduled)"
     else:
-        mb = _pick_fresh_pool_mailbox()
+        mb = _pick_fresh_pool_mailbox(AUTO_RESERVE_GENDER)
         if mb:
             result["assigned"] = {"mailbox": mb, "has_resume": _has_resume(mb)}
             if not dry_run:

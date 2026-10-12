@@ -109,13 +109,89 @@ def stage_to_mac(manifest: dict, resume_path: str | None) -> dict:
     return results
 
 
+_CLEANED = os.path.join(os.path.dirname(__file__), "..", "data", "cockpit_cleaned.json")
+
+
+def _load_cleaned() -> set[str]:
+    try:
+        with open(_CLEANED, encoding="utf-8") as f:
+            return set(json.load(f).get("cleaned") or [])
+    except Exception:
+        return set()
+
+
+def _save_cleaned(cleaned: set[str]) -> None:
+    try:
+        os.makedirs(os.path.dirname(_CLEANED), exist_ok=True)
+        tmp = _CLEANED + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"cleaned": sorted(cleaned)[-5000:]}, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, _CLEANED)
+    except Exception:
+        pass
+
+
+def cleanup_done(responsible_id: int = ALAN_ID, dry_run: bool = False) -> dict:
+    """Auto-delete the résumé (the whole `~/NativelyInbox/<mailbox>` dir) from the Mac for собесы the
+    owner CONFIRMED and that were SUCCESSFULLY conducted (`done_at` set) — owner 2026-10-12: don't
+    leave a passed candidate's PII sitting on the Mac. Idempotent via a `cockpit_cleaned.json` sidecar
+    (so we rm once). Guarded: a Mac-offline / ssh failure just leaves it for the next sweep."""
+    out = {"candidates": [], "removed": [], "mac_online": None, "dry_run": dry_run}
+    try:
+        from backend.interviews import cockpit_wake
+        with mail_db._cur() as cur:
+            cur.execute(
+                """SELECT id, mailbox, start_ts FROM iv_interviews
+                   WHERE responsible_id=%s AND status<>'cancelled' AND done_at IS NOT NULL
+                     AND mailbox NOT LIKE 'test_iv_%%'""", (responsible_id,))
+            rows = [dict(r) for r in cur.fetchall()]
+    except Exception as e:  # noqa: BLE001
+        out["error"] = str(e)
+        return out
+    cleaned = _load_cleaned()
+    todo = []
+    for r in rows:
+        key = cockpit_wake.confirm_key(r)          # id:date — same key the confirm flow records
+        if not cockpit_wake.confirmed_yes(key):    # only ones the owner confirmed «Буду»
+            continue
+        if r["mailbox"] in cleaned:
+            continue
+        todo.append(r)
+    out["candidates"] = [r["mailbox"] for r in todo]
+    if not todo:
+        return out
+    if dry_run:
+        return out
+    # verify the Mac is reachable before issuing removals
+    ok, _ = _run(["ssh", "-o", "ConnectTimeout=20", "-o", "BatchMode=yes", MAC_SSH, "true"], timeout=25)
+    out["mac_online"] = ok
+    if not ok:
+        return out
+    for r in todo:
+        mb = r["mailbox"]
+        rok, _ = _run(["ssh", "-o", "ConnectTimeout=20", "-o", "BatchMode=yes", MAC_SSH,
+                       f"rm -rf {MAC_INBOX}/{mb}"], timeout=40)
+        if rok:
+            cleaned.add(mb)
+            out["removed"].append(mb)
+    _save_cleaned(cleaned)
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="print the manifest, stage nothing")
     ap.add_argument("--stage", action="store_true", help="scp résumé + manifest to the Mac")
+    ap.add_argument("--cleanup", action="store_true",
+                    help="delete résumé from the Mac for confirmed+conducted (done) собесы")
     ap.add_argument("--mailbox", help="force a specific mailbox (prove the pipeline)")
     ap.add_argument("--responsible", type=int, default=ALAN_ID)
     args = ap.parse_args()
+
+    if args.cleanup:
+        res = cleanup_done(args.responsible, dry_run=args.dry_run)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
 
     iv = next_interview(args.responsible, mailbox=args.mailbox)
     if not iv:

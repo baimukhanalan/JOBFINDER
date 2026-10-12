@@ -303,6 +303,14 @@ def tick() -> int:
     except Exception as e:
         logger.warning("tick: cockpit pass failed: %s", e)
 
+    # ADDITIVE: Cockpit evening PLAN — ~18:00 Almaty, propose the evening (regular + mass-hiring),
+    # ask the start time + offer cancel/adjust BEFORE any prep. Once/day, guarded.
+    try:
+        from backend.interviews import cockpit_plan
+        cockpit_plan.maybe_plan_pass(now)
+    except Exception as e:
+        logger.warning("tick: cockpit plan pass failed: %s", e)
+
     announcements = db.due_announcements()
     due120 = db.due_reminders(now, 120)
     due60 = db.due_reminders(now, 60)

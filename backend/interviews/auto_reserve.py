@@ -180,8 +180,14 @@ def _pick_fresh_pool_mailbox(gender: str | None = None) -> str | None:
 
 
 # --------------------------------------------------------------------------- the lane
-def run(dry_run: bool = True, notify: bool = False, now: datetime | None = None) -> dict:
-    """One tick. Returns a plan/result summary; never raises into the caller."""
+def run(dry_run: bool = True, notify: bool = False, now: datetime | None = None,
+        approve: bool = False) -> dict:
+    """One tick. Returns a plan/result summary; never raises into the caller.
+
+    `approve` GATES the ASSIGN step (owner 2026-10-13: «бот не должен назначать обычное интервью без
+    разрешения»). Without it the lane NEVER auto-owns a new pool interview — it only RESERVES a time
+    for собесы the owner ALREADY approved (assigned). The bot proposes assignment and, on the owner's
+    «✅ Назначить» tap, calls `assign_from_pool` (which runs the ASSIGN with the approval)."""
     now = now or datetime.now(timezone.utc)
     rid = RESPONSIBLE_ID
     tz = _resp_tz(rid)
@@ -190,10 +196,12 @@ def run(dry_run: bool = True, notify: bool = False, now: datetime | None = None)
     result = {"dry_run": dry_run, "responsible_id": rid, "tz": str(tz), "date": today,
               "assigned": None, "reserved": [], "manual_booking": [], "skipped_assign": None}
 
-    # 1) ASSIGN — at most ASSIGN_PER_DAY per day; only when his unscheduled queue is at/below it
+    # 1) ASSIGN — GATED on explicit approval (never auto-assigns a regular собес without permission)
     already = state.get("assigned_on") == today
     unsched = _unscheduled(rid)
-    if already:
+    if not approve:
+        result["skipped_assign"] = "needs approval (owner confirms assignment in the bot)"
+    elif already:
         result["skipped_assign"] = "already assigned today"
     elif len(unsched) >= max(ASSIGN_PER_DAY * 3, 3):
         result["skipped_assign"] = f"queue not low ({len(unsched)} unscheduled)"
@@ -265,13 +273,43 @@ def run(dry_run: bool = True, notify: bool = False, now: datetime | None = None)
     return result
 
 
+def assign_from_pool(n: int, *, gender: str | None = None, now: datetime | None = None) -> dict:
+    """APPROVED assignment (owner tapped «✅ Назначить» in the bot): hand Alan up to `n` fresh pool
+    собесы (résumé-present preferred), then reserve the evening slots. Returns a summary. Guarded."""
+    rid = RESPONSIBLE_ID
+    assigned: list[str] = []
+    try:
+        rows = pool.unallocated(limit=400, include_expired=False, gender=gender)
+        picks: list[str] = []
+        for r in rows:                              # résumé-present first, then the rest, keep order
+            if _has_resume(r["mailbox"]):
+                picks.append(r["mailbox"])
+        if len(picks) < n:
+            for r in rows:
+                if r["mailbox"] not in picks:
+                    picks.append(r["mailbox"])
+        for mb in picks[:max(0, int(n))]:
+            try:
+                if pool.allocate_specific(mb, rid):
+                    assigned.append(mb)
+            except Exception:
+                pass
+    except Exception as exc:                        # pool read failed — nothing assigned
+        return {"assigned": assigned, "error": str(exc), "reserved": []}
+    # reserve times for the newly-owned (and any other un-timed) собесы
+    res = run(dry_run=False, notify=False, now=now, approve=False)  # approve=False: don't auto-pull MORE
+    return {"assigned": assigned, "count": len(assigned), "reserved": res.get("reserved", [])}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Daily auto-assign + evening-slot reservation for Alan Bai")
     ap.add_argument("--dry-run", action="store_true", help="plan only, change nothing")
     ap.add_argument("--notify", action="store_true",
                     help="leave the ivremind reminders armed (default: suppress, Cockpit reminds)")
+    ap.add_argument("--approve", action="store_true",
+                    help="ALLOW auto-assigning a fresh pool собес (default OFF — bot-gated per owner)")
     args = ap.parse_args()
-    res = run(dry_run=args.dry_run, notify=args.notify)
+    res = run(dry_run=args.dry_run, notify=args.notify, approve=args.approve)
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 

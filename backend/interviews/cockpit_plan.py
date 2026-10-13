@@ -103,7 +103,7 @@ def parse_callback_data(data: str) -> tuple[str, str] | None:
     parts = data.split(":", 2)
     action = parts[1] if len(parts) > 1 else ""
     arg = parts[2] if len(parts) > 2 else ""
-    if action not in ("h", "x", "xm", "ok", "plan"):
+    if action not in ("h", "x", "xm", "ok", "plan", "a"):
         return None
     return action, arg
 
@@ -145,9 +145,11 @@ def _fmt_local(ts: datetime | None, tz: ZoneInfo = TZ) -> str:
 
 
 def render_plan(regular: list[dict], masshiring: list[dict], start_hour: int,
-                date_label: str = "") -> tuple[str, list[list[dict]]]:
+                date_label: str = "", pool_count: int = 0, assign_n: int = PER_EVENING
+                ) -> tuple[str, list[list[dict]]]:
     """Build the plan message text + inline keyboard. `regular` = [{id, who, company, start_ts}],
-    `masshiring` = [{who, company, role, time_text, hash}]. PURE."""
+    `masshiring` = [{who, company, role, time_text, hash}], `pool_count` = unallocated regular собесы
+    available to assign (owner must APPROVE — nothing is assigned without a tap). PURE."""
     lines = [f"🗓 План собесов на вечер{(' · ' + date_label) if date_label else ''} (Алматы)",
              f"Начало вечера: {start_hour:02d}:00 · шаг 30 мин"]
     buttons: list[list[dict]] = []
@@ -157,7 +159,7 @@ def render_plan(regular: list[dict], masshiring: list[dict], start_hour: int,
     buttons.append(hour_row)
 
     if regular:
-        lines.append("\n📋 ОБЫЧНЫЕ СОБЕСЫ (по приоритету, Алан):")
+        lines.append("\n📋 ОБЫЧНЫЕ СОБЕСЫ (назначены, Алан):")
         for iv in regular:
             t = _fmt_local(iv.get("start_ts"))
             who = iv.get("who") or "кандидат"
@@ -165,6 +167,17 @@ def render_plan(regular: list[dict], masshiring: list[dict], start_hour: int,
             lines.append(f"• {t} · {who} · {co}")
             buttons.append([{"text": f"❌ Отменить {t} {who[:16]}",
                              "callback_data": callback_data("x", iv.get("id"))}])
+
+    # PROPOSAL — assign fresh pool собесы only on the owner's explicit tap (never auto-assigned)
+    if pool_count > 0:
+        n = max(1, min(int(assign_n), int(pool_count)))
+        lines.append(f"\n🆕 В пуле {pool_count} обычных собесов (по приоритету). "
+                     f"Назначить на вечер — только по твоей кнопке:")
+        row = [{"text": f"✅ Назначить {n} на {start_hour:02d}:00",
+                "callback_data": callback_data("a", n)}]
+        if pool_count > n:
+            row.append({"text": "➕ ещё 3", "callback_data": callback_data("a", n + 3)})
+        buttons.append(row)
     if masshiring:
         lines.append("\n🎯 МАСС-ХАЙРИНГ (события найма, мужские профили):")
         for ev in masshiring:
@@ -340,8 +353,18 @@ def send_plan(now: datetime | None = None) -> bool:
     masshiring = masshiring_items(male_only=bool(s.get("male_only_masshiring", True)))
     date_label = _plan_date(now).strftime("%d.%m")
     text, buttons = render_plan(regular, masshiring, int(s.get("start_hour", DEFAULT_START_HOUR)),
-                                date_label=date_label)
+                                date_label=date_label, pool_count=_pool_count())
     return notify.send_dm_buttons(chat, text, buttons)
+
+
+def _pool_count() -> int:
+    """How many regular собесы are in the free pool (available to assign on approval). Any gender —
+    regular собесы go to Alan by priority regardless of gender."""
+    try:
+        from backend.interviews import pool
+        return int(pool.count_unallocated())
+    except Exception:
+        return 0
 
 
 def handle_plan_callback(action: str, arg: str, *, chat_id: int | None = None,
@@ -370,6 +393,17 @@ def handle_plan_callback(action: str, arg: str, *, chat_id: int | None = None,
             out["notice"] = "Масс-хайринг отменён. Готовый текст письма рекрутеру ниже 👇"
         else:
             out["notice"] = "Не нашёл это событие найма (возможно, уже снято)"
+    elif action == "a":
+        try:
+            n = int(arg)
+        except (ValueError, TypeError):
+            n = PER_EVENING
+        from backend.interviews import auto_reserve
+        r = auto_reserve.assign_from_pool(n, now=now)
+        cnt = r.get("count", len(r.get("assigned") or []))
+        out["notice"] = (f"Назначил {cnt} обычных собес(ов) и выставил время ✅"
+                         if cnt else "В пуле нет доступных собесов для назначения")
+        out["resend_plan"] = True
     elif action == "ok":
         out["notice"] = ("План подтверждён ✅ За ~45 мин до каждого собеса спрошу «будешь за маком» "
                          "и подготовлю Natively с резюме.")
@@ -402,10 +436,11 @@ def maybe_plan_pass(now: datetime | None = None) -> int:
     date_iso = local.date().isoformat()
     if plan_already_sent(date_iso):
         return 0
-    # only if there is something to plan tonight (regular собес later today, or a mass-hiring item)
+    # only if there is something to plan tonight: a regular собес later today, a mass-hiring item,
+    # OR pool собесы to PROPOSE for assignment (owner approves the assignment in the bot).
     regular = [iv for iv in regular_tonight(now) if _fmt_future(iv.get("start_ts"), now)]
     mh = masshiring_items(male_only=bool(settings().get("male_only_masshiring", True)))
-    if not regular and not mh:
+    if not regular and not mh and _pool_count() <= 0:
         return 0
     sent = send_plan(now)
     mark_plan_sent(date_iso)   # mark even on failure so a bad chat can't re-send every tick

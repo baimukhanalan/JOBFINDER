@@ -49,6 +49,37 @@ def test_render_plan_builds_rows_and_buttons():
     assert any(b["callback_data"] == cp.callback_data("ok") for b in flat)
 
 
+def test_render_plan_proposes_assignment_only_with_pool():
+    # no pool → NO assign button (nothing is scheduled without approval, and nothing to propose)
+    _, btns0 = cp.render_plan([], [], 20, pool_count=0)
+    flat0 = [b for row in btns0 for b in row]
+    assert not any(b["callback_data"].startswith("cp:a:") for b in flat0)
+    # pool present → an explicit «Назначить N» button (owner must tap)
+    text, btns = cp.render_plan([], [], 20, pool_count=12, assign_n=5)
+    assert "Назначить" in text or any("Назначить" in b["text"] for row in btns for b in row)
+    flat = [b for row in btns for b in row]
+    assert any(b["callback_data"] == cp.callback_data("a", 5) for b in flat)
+
+
+def test_handle_plan_callback_assign_requires_tap(monkeypatch):
+    calls = {}
+    import backend.interviews.auto_reserve as ar
+    def _fake_assign(n, **k):
+        calls["n"] = n
+        return {"count": n, "assigned": ["a"] * n}
+    monkeypatch.setattr(ar, "assign_from_pool", _fake_assign)
+    def _fake_send(now=None):
+        calls["resent"] = True
+        return True
+    monkeypatch.setattr(cp, "send_plan", _fake_send)
+    import backend.interviews.notify as notify
+    monkeypatch.setattr(notify, "answer_callback", lambda *a, **k: True)
+    monkeypatch.setattr(notify, "send_dm", lambda *a, **k: True)
+    out = cp.handle_plan_callback("a", "5", chat_id=1, callback_query_id="q")
+    assert calls["n"] == 5 and calls.get("resent") is True
+    assert "Назначил 5" in out["notice"]
+
+
 def test_render_plan_empty_evening():
     text, btns = cp.render_plan([], [], 20)
     assert "собесов нет" in text

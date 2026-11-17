@@ -78,7 +78,13 @@ def _adapter(platform: str, mailbox: str = ""):
 
 
 async def run(platform: str, limit: int, concurrency: int) -> dict:
-    invites = discover.discover(platform, limit=limit)
+    if platform == "hallo":
+        # Claim through the parallel drain's flock'd claim file so a manual / event-triggered discovery
+        # run and the `jobfinder-hallo-drain` lanes can never drive the same single-use token.
+        from backend.tools import parallel_hallo_drain
+        invites = parallel_hallo_drain.claim_batch(discover.discover(platform, limit=None), limit)
+    else:
+        invites = discover.discover(platform, limit=limit)
     if not invites:
         logger.info("no pending %s invites", platform)
         return {}

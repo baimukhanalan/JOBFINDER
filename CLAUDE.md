@@ -54,6 +54,13 @@ uvicorn dashboard_app:app` is BROKEN).
   'PYTHONPATH=. python3 -m backend.tools.shl_assess_runner --watch --interval 90 --concurrency 1'"` → `pm2 save`. NB: a
   watcher that's UP but whose drives fail (stuck/error) is NOT a pm2-`down` — that's the health «Ассессменты» group's ALERT,
   fixed in code (the DIRECT-first egress, `_shl_proxy`), not by a restart.
+- `jobfinder-hallo-drain` → `parallel_hallo_drain --max-lanes 8` (`DISPLAY=:98` + `sg mail`, added 2026-11-17) —
+  the always-on PARALLEL TP Hallo.ai backlog drainer (replaced the single-lane `10,30,50` hallo cron). Supervised by
+  `health_heal` like every `jobfinder-*`. Recreate: `pm2 start /usr/bin/bash --name jobfinder-hallo-drain --cwd
+  /home/projects/jobfinder -- -c "cd /home/projects/jobfinder && exec env DISPLAY=:98 sg mail -c 'PYTHONPATH=. python3 -m
+  backend.tools.parallel_hallo_drain --max-lanes 8'"` → `pm2 save`. **Tune live via `logs/hallo_drain_lanes`
+  (`lanes=N load_factor=F floor=K`), NOT a restart — a restart kills every in-flight drive = burned single-use tokens.**
+  Details in the Harvester section.
 - nginx vhost `jobs.systeam.kz` (certbot SSL): `/`→8099, `/copilot/`→8102, `/vnc/`→6090. `location /` is `auth_basic off`,
   gated in-app (`dash_auth.py` fail-closed middleware; unauth → `/login`). **basic-auth (`/etc/nginx/.htpasswd-jobs`, user
   `job2026`) kept ONLY on `/copilot/` + `/vnc/`.** Extension endpoints (`/draft /assist /profile_form /job_pack /resume_file
@@ -429,8 +436,8 @@ US-residential slot in the moment one is available) WITHOUT degrading what works
   "Finish disabled" rewind on the last figure/sales item, local-model sales fallback, drafted 120–160-word answers for open
   spoken prompts, Hallo audio capture for listening. Battery ≈16–18 min. Figure-reasoning items stay guesses until a vision
   solver is funded (or `HARVEST_CLAUDE_SOLVER=1`). Tests: `test_hallo_adapter.py`.
-  Backlog drain cron `10,30,50 * * * *` `harvest_runner --platform hallo --limit 3` (`flock -n logs/harvest_hallo_cron.lock`,
-  `DISPLAY=:98`, `sg mail`; serialized with AMCAT + the event trigger by harvest_runner's own lock) → `logs/harvest_hallo.log`.
+  Backlog drain = pm2 **`jobfinder-hallo-drain`** (`parallel_hallo_drain`, see the Harvester section) — the single-lane
+  `10,30,50` `harvest_runner --platform hallo --limit 3` cron was REMOVED 2026-11-17 (couldn't keep up with ~100 invites/day).
 - **`upsert_jobs` drops out-of-range salary** (non-numeric or ≥10M) — a NUMERIC(10,2) overflow used to abort the WHOLE collect.
 - **Maximus `_maximus_params`** sends `conditionalLinkConfig` only when the widget config has it (else HTTP 500 → 0 rows).
 - **Alorica moved to the Bling API** (`POST alorica-api.bling-ai.com/alorica-service/api/req/external/filter`, `workType=Remote`);
@@ -1565,6 +1572,24 @@ amcat,hallo,harver,taleo}.py`. CLI `harvest_runner.py --platform amcat --limit 1
   hook uses discovery — the `779b450` `--url`-only fix did NOT cover it). **Touching the hook needs `pm2 restart
   jobfinder-mail-indexer`** (harvest_runner code changes don't — it's a fresh subprocess). Live-proven: a fresh hallo invite is
   enumerated pending + would be driven; the trigger already ships in the deployed indexer.
+- **PARALLEL Hallo drain = pm2 `jobfinder-hallo-drain` (`tools/parallel_hallo_drain.py`, 2026-11-17).** ~100 TP Hallo invites
+  arrive/day and one battery is ~16-25 min, so a single lane can't keep up. The service runs ≤`--max-lanes` lane threads
+  FOREVER: each claims the NEWEST pending invite (`discover('hallo')`, ~3500 incl. old reminders; expired tokens bail fast as
+  `wall_expired` and are recorded burned) and drives it via `harvest_runner --url … --mailbox <local>@takhet.com --record-state`
+  (state → `harvest_state.json`, CRM «пройдено» on completion); when nothing is pending it sleeps `--idle-secs` and
+  re-discovers. Isolation per lane: `HARVEST_LOCK_SUFFIX=hl<i>` (own harvest_runner lock), `HARVEST_MIC_SUFFIX=hl<i>` (own
+  pulse sink + core mic pin), `CAMERA_SHARED_READER=1` (the persistent `camera_daemon` is the ONE `/dev/video0` writer).
+  NO DOUBLE-DRIVE: flock'd claim file `logs/hallo_drain_claimed.tsv` shared with `harvest_runner`'s discovery mode for hallo
+  (`claim_batch`), and `mail_indexer._maybe_trigger_hallo` is a NO-OP while the service holds `logs/hallo_drain.lock`
+  (`drain_running()`; indexer restarted 2026-11-17). **Governor:** never start below `--min-mem-gib` (6) MemAvailable; above
+  `floor` running drives also hold while load5 > `load_factor`×nproc; starts spaced ≥45s. The floor matters: this box's load
+  avg is dominated by co-tenants (demucs, emulators, `claude -p` pre-solvers) and lags our own finished drives — a pure load
+  gate stalled the drain at ZERO drives (seen live). Per-drive `HARVEST_SESSION_SECS=2700`, hard kill 3000s → `lane_timeout`
+  (the old cron's 20-min default timed out a battery at load ~25). Logs: driver → pm2 out log, per lane `logs/hallo_lane_<i>.log`,
+  one TSV row per drive `logs/hallo_drain_stats.tsv` (ts lane mailbox status secs load5 lanes). Concurrency hardening same
+  commit: `discover.mark` is now flock'd (parallel lanes dropped each other's state records) and `bank._save` flocks the
+  merge+replace and adopts a NEWER (`answer_key.ts`) disk key over a stale in-memory one (so an offline pre-solver's re-keys
+  survive live lanes). **RAMP 2026-11-17:** measured on the live box (12 cores, co-tenant load ~10 before any drive), all drives COMPLETED (16/16, 0 TargetClosed / 0 device-check walls / 0 timeouts): 2-3 concurrent → 18.5-18.8 min/battery (~7-10/hr); 4 lanes + the old cron (5 concurrent) → 22-25 min (~12/hr); 5-6 → ~20-21 min (~15/hr); **8 lanes → ~21-24 min (one 36-min outlier) ≈ 20-21 completions/hr**, load5 26-40, CPU idle 1-17%, MemAvailable ≥16 GiB. Battery time is mostly Hallo's own record/playback timers, so it barely stretches with lanes — the ceiling is CPU (idle ~1% at 8). **Chosen: 8 lanes, load_factor 2.25 (gate 27), floor 5** (defaults; the live box also has them in `logs/hallo_drain_lanes`). >8 needs `--max-lanes` + a restart and would starve the TP/Workday/Maximus `:98` crons + co-tenants on a saturated CPU — not worth it. Memory/swap: swap was already 100% used by co-tenants before the drain; MemAvailable never neared the 6 GiB gate. Tests: `test_parallel_hallo_drain.py`.
 - **Reachability:** the rich surface is **AMCAT/TP** (`amcatglobal.aspiringminds.com`, from `talentcentral@shl.com`, single-use
   ES256-JWT autologin — open a FRESH token). Device-check PASSES with the fake mic+camera; walks the WHOLE battery (Diagnostic
   → SVAR ×4 → Typing → Personality → Basic Analytical → Sales). **Maximus SHL-OPQ** is the one passable assessment

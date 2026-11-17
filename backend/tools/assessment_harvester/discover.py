@@ -74,9 +74,23 @@ def save_state(state: dict) -> None:
 
 
 def mark(url: str, status: str) -> None:
-    st = load_state()
-    st[url] = status
-    save_state(st)
+    # flock'd read-modify-write: parallel lanes (parallel_hallo_drain / parallel_taleo_drain) mark
+    # concurrently, and an unlocked RMW silently drops a sibling's record (→ a burned token re-served).
+    try:
+        os.makedirs(_DATA, exist_ok=True)
+        lk = open(STATE_PATH + ".lock", "a+")
+    except Exception:
+        lk = None
+    try:
+        if lk is not None:
+            import fcntl
+            fcntl.flock(lk, fcntl.LOCK_EX)
+        st = load_state()
+        st[url] = status
+        save_state(st)
+    finally:
+        if lk is not None:
+            lk.close()
 
 
 def link_from_path(path: str, link_re: re.Pattern, *, unquote: bool = False):

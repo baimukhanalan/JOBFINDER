@@ -354,6 +354,15 @@ def _maybe_trigger_hallo(row, seen):
                  and any(k in subj for k in ("assessment", "few steps away", "great opportunity")))
     if "hallo.ai" not in fe and not tp_invite:
         return
+    # The pm2 `jobfinder-hallo-drain` service drains newest-first continuously — while it is up, a
+    # fresh invite is picked up by its next claim, so the trigger must NOT spawn a competing browser
+    # (nor run the stuck-watchdog over the drain's lanes).
+    try:
+        from backend.tools import parallel_hallo_drain
+        if parallel_hallo_drain.drain_running():
+            return
+    except Exception:
+        pass
     if _mem_available_kb() < 6 * 1024 * 1024:   # < 6 GiB available → too tight to add a headful browser
         return
     import subprocess

@@ -65,16 +65,24 @@ def _load() -> dict:
 
 def _save() -> None:
     bank = _load()
+    lk = None
     try:
         _os.makedirs(_os.path.dirname(_BANK_PATH), exist_ok=True)
+        # Serialize the read→merge→replace across processes (parallel harvest lanes + an offline
+        # pre-solver) so the residual window below can't drop a sibling's write.
+        try:
+            import fcntl as _fcntl
+            lk = open(_BANK_PATH + ".lock", "a+")
+            _fcntl.flock(lk, _fcntl.LOCK_EX)
+        except Exception:
+            lk = None
         # MERGE the on-disk bank into our copy so a CONCURRENT process's writes are never dropped. Each
         # candidate subprocess holds a module-level `_BANK` loaded at its start; a plain save of that
         # stale copy is last-writer-wins and would DELETE any ITEM or answer_key a sibling appended to
         # disk after we cached (the mass run has many concurrent lanes). Grow-only UNION: add every disk
         # item we lack (a sibling's new question), and adopt a disk answer_key when our copy has none.
-        # We only ever ADD, never remove. (Residual: the tiny read→os.replace window can still lose a
-        # write that lands in between — acceptable + far smaller than the previous drop-everything bug;
-        # an flock would close it fully if concurrency ever grows.)
+        # We only ever ADD, never remove. The flock above closes the read→os.replace window for every
+        # writer that goes through _save (a writer that bypasses it is still merged on our next save).
         try:
             with open(_BANK_PATH, encoding="utf-8") as f:
                 disk = _json.load(f)
@@ -86,6 +94,9 @@ def _save() -> None:
                     mitems[k] = de                         # a sibling's new item we don't have — keep it
                 elif de.get("answer_key") and not me.get("answer_key"):
                     me["answer_key"] = de["answer_key"]     # a sibling keyed it — adopt the key
+                elif (isinstance(de.get("answer_key"), dict) and isinstance(me.get("answer_key"), dict)
+                      and str(de["answer_key"].get("ts") or "") > str(me["answer_key"].get("ts") or "")):
+                    me["answer_key"] = de["answer_key"]     # a NEWER key on disk (re-solve) beats our stale copy
         except Exception:
             pass
         tmp = f"{_BANK_PATH}.{_os.getpid()}.tmp"
@@ -94,6 +105,9 @@ def _save() -> None:
         _os.replace(tmp, _BANK_PATH)
     except Exception:
         pass
+    finally:
+        if lk is not None:
+            lk.close()
 
 
 def record(*, platform: str, item_type: str, question: str,

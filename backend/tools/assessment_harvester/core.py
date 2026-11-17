@@ -119,21 +119,57 @@ async def _open_prompt_answer(platform: str, q: str, mailbox: str = "") -> str:
     """For an OPEN spoken/video prompt with no prepared answer, draft a short first-person answer with
     the local model and cache it as the item's answer_key (replayed on a recurrence). Returns "" for a
     read-aloud passage or when drafting fails (caller then speaks the shown text)."""
-    if platform != "hallo" or not answer_key.is_open_prompt(q):     # Hallo-scoped (other lanes unchanged)
+    from backend.tools.assessment_harvester import presolve
+    if platform != "hallo" or not presolve.is_open_spoken(q):       # Hallo-scoped (other lanes unchanged)
         return ""
     try:
         txt = await answer_key.spoken_answer(q)
     except Exception:
         txt = None
+    src = "live_llm_spoken"
+    if not txt:                                   # local model down -> subscription CLI (opt-in)
+        try:
+            from backend.tools.assessment_harvester import presolve
+            if presolve.enabled_for(platform):
+                _ak = await asyncio.wait_for(asyncio.to_thread(presolve.solve, platform, "video", q),
+                                             presolve._live_timeout() + 5)
+                txt, src = ((_ak or {}).get("text"), "presolve_cli")
+        except Exception:
+            txt = None
     if not txt:
         return ""
     try:
-        bank.set_answer(platform, q, [], {"text": txt, "index": None, "source": "live_llm_spoken",
+        bank.set_answer(platform, q, [], {"text": txt, "index": None, "source": src,
                                           "needs_vision": False, "ts": bank._now()})
     except Exception:
         pass
     logger.info("[%s] spoken answer drafted (%d words) for %r", mailbox, len(txt.split()), q[:60])
     return txt
+
+
+def _is_open_q(platform: str, q: str) -> bool:
+    """Open spoken prompt? Hallo uses the stricter instruction-anchored test; other lanes unchanged."""
+    if platform == "hallo":
+        from backend.tools.assessment_harvester import presolve
+        return presolve.is_open_spoken(q)
+    return answer_key.is_open_prompt(q)
+
+
+async def _strong_pick(platform: str, item_type: str, question: str, opt_txt: list,
+                      shot: str | None = None) -> int | None:
+    """Solve-now for a NEW (unkeyed) MCQ through the shared `presolve` mechanism (cheap subscription
+    CLI solver; reads the item screenshot when given). Gated per platform by `presolve.enabled_for`
+    (Hallo on by default). None when disabled/failed — caller keeps its existing fallback chain."""
+    try:
+        from backend.tools.assessment_harvester import presolve
+        if len(opt_txt) < 2 or not presolve.enabled_for(platform):
+            return None
+        t = presolve._live_timeout()
+        ak = await asyncio.wait_for(asyncio.to_thread(
+            presolve.solve, platform, item_type, question, list(opt_txt), shot, t), t + 5)
+        return ak["index"] if ak and isinstance(ak.get("index"), int) else None
+    except Exception:
+        return None
 
 
 def classify(item: dict) -> tuple[str, bool]:
@@ -882,7 +918,7 @@ async def harvest_one(url: str, mailbox: str, adapter, *, max_items: int = 320,
                             prepared = bank.answer_for(adapter.platform, q, [])
                             if prepared and (prepared.get("text") or "").strip():
                                 say = prepared["text"].strip()
-                            elif not item.get("_walk_only") and answer_key.is_open_prompt(q):
+                            elif not item.get("_walk_only") and _is_open_q(adapter.platform, q):
                                 say = (await _open_prompt_answer(adapter.platform, q, mailbox)) or q.strip()
                             elif not item.get("_walk_only"):
                                 say = (q or "").strip() or None                     # read-aloud
@@ -970,6 +1006,13 @@ async def harvest_one(url: str, mailbox: str, adapter, *, max_items: int = 320,
                             banked = bank.answer_for(adapter.platform, q, [], _msig(item))
                         except Exception:
                             banked = None
+                        if not banked and q:                 # new writing prompt -> solve now + bank it
+                            try:
+                                from backend.tools.assessment_harvester import presolve
+                                banked = await presolve.live_key(adapter.platform, "writing", q, [], None,
+                                                                 _msig(item))
+                            except Exception:
+                                banked = None
                         try:
                             email = await writex.draft_email(q or item.get("body") or "", banked=banked)
                         except Exception:
@@ -1079,19 +1122,31 @@ async def harvest_one(url: str, mailbox: str, adapter, *, max_items: int = 320,
                         if idx is None and not has_img and not item.get("_no_llm_solve"):  # solve live
                             solve_q = (f"[You heard this dialogue]: {listen_ctx}\n\nQuestion: {q}"
                                        if listen_ctx else q)
-                            try:
-                                live_idx = await answer_key.solve_one(solve_q, opt_txt)
-                            except Exception:
-                                live_idx = None
+                            live_idx = None
+                            # a NEW unseen text item is solved NOW by the shared presolve mechanism
+                            # (subscription CLI, no API credit; Hallo on by default, others opt-in via
+                            # HARVEST_PRESOLVE=1) — the weak local model stays the fallback.
+                            live_idx = await _strong_pick(adapter.platform, item_type, solve_q, opt_txt)
                             if live_idx is not None:
-                                idx, pick_src, live_cache = live_idx, "live_llm", True
-                                cache_src = "dialog_llm" if listen_ctx else "live_llm"
+                                idx, pick_src, live_cache, cache_src = live_idx, "presolve_cli", True, "presolve_cli"
+                            if live_idx is None:
+                                try:
+                                    live_idx = await answer_key.solve_one(solve_q, opt_txt)
+                                except Exception:
+                                    live_idx = None
+                                if live_idx is not None:
+                                    idx, pick_src, live_cache = live_idx, "live_llm", True
+                                    cache_src = "dialog_llm" if listen_ctx else "live_llm"
                     # If core couldn't key/solve the item AND the adapter has its OWN vision cascade
                     # (Harver `_vision_pick`), DON'T fabricate a random click: a random idx is a valid
                     # int, so the adapter's `isinstance(index,int) and 0<=index<n` replay branch would
                     # TRUST it and never run vision — blind-clicking a coin-flip on a scored cognitive
                     # item. Pass idx=None so the adapter's cascade decides. Adapters WITHOUT a vision
                     # cascade (AMCAT/base) keep the random fallback (byte-identical behavior).
+                    if idx is None and has_img and shot and not harvest_random and not item.get("_no_llm_solve"):
+                        _vi = await _strong_pick(adapter.platform, item_type, q, opt_txt, shot)
+                        if _vi is not None:
+                            idx, pick_src, live_cache, cache_src = _vi, "presolve_cli_vision", True, "presolve_cli_vision"
                     delegate_vision = idx is None and hasattr(adapter, "_vision_pick")
                     if idx is None and not delegate_vision:
                         idx = random.randint(0, len(opts) - 1)
@@ -1107,7 +1162,7 @@ async def harvest_one(url: str, mailbox: str, adapter, *, max_items: int = 320,
                         try:
                             bank.set_answer(adapter.platform, q, opt_txt,
                                             {"text": chosen["text"], "index": idx, "source": cache_src,
-                                             "needs_vision": False, "ts": bank._now()}, _msig(item))
+                                             "needs_vision": cache_src == "presolve_cli_vision", "ts": bank._now()}, _msig(item))
                         except Exception:
                             pass
                     logger.info("[%s] #%d %s%s q=%r opts=%d pick=%d (%s)",

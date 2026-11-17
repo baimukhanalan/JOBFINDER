@@ -1611,6 +1611,28 @@ amcat,hallo,harver,taleo}.py`. CLI `harvest_runner.py --platform amcat --limit 1
   Typing at 75 WPM. **qa_bot import** (`import_qa_snapshot.py`, source `data/qa_snapshot/`): Sales best/worst SJT + Analytical +
   WriteX email into the bank (Sales replay via `adapter.answer_best_worst` — the live AMCAT Sales DOM is a TODO). Tests:
   `test_import_qa_snapshot.py`, `test_writex.py`, `test_harvest_bank.py`.
+- **PRESOLVE — one solve-once/replay mechanism for EVERY platform (`presolve.py`, 2026-11-17).** detect item → banked+keyed?
+  REPLAY → else SOLVE NOW with the cheap subscription CLI (`claude_cli_solver`, `claude -p`, model `HARVEST_CLAUDE_MODEL`
+  default haiku, reads the item screenshot for image items, short prompt, NO API credit) → `bank.set_answer` → replayed
+  forever. Entry points: `presolve.solve(platform,item_type,question,options,image)` (the single solver: MCQ → `{text,index}`;
+  Hallo open video/speaking prompt → `{text,kind:'scenario'}` 120-160 words; writing → `{text,body,subject,to:None,kind:'email'}`);
+  `presolve.live_key(...)` (replay-or-solve-and-bank); core calls it LIVE via `_strong_pick` (new text MCQ BEFORE the local
+  model; image MCQ with a screenshot BEFORE random/adapter vision; cached as `presolve_cli`/`presolve_cli_vision`), the open-prompt
+  fallback (`_open_prompt_answer`, after the local model) and the writing branch (a new prompt is solved + banked, then
+  `writex.draft_email` reuses it). Any failure → the old heuristics (local model / `csr_pick` / random / adapter vision).
+  **Sweeper:** `PYTHONPATH=. python3 -m backend.tools.assessment_harvester.presolve [--platform P] [--limit N] [--workers 4]
+  [--types mcq,spoken,writing] [--redo-weak] [--dry-run]` keys every unkeyed banked item through the SAME `solve` (fcntl
+  `logs/presolve.lock`, saves via `bank._save` every 25) — cron-able. **Gate `presolve.enabled_for`:** Hallo ON by default;
+  `HARVEST_PRESOLVE=1` (or legacy `HARVEST_CLAUDE_SOLVER=1`) enables amcat/harver/shl too; `HARVEST_PRESOLVE=0` kills it
+  everywhere. Live per-call cap `HARVEST_PRESOLVE_LIVE_TIMEOUT` (default 35s; a solve takes ~10-15s). Spoken keys are
+  HALLO-ONLY on purpose (the core speaking branch replays ANY banked text — an AMCAT SVAR repeat item must never be keyed);
+  Harver forced-choice slider pairs (`[1=…] … [6=…]`, decided inside the adapter) are skipped. **Hallo bank pre-solved
+  2026-11-17 (source `presolved`):** 2267 MCQs (1635 unkeyed + 632 weak `live_llm`/`dialog_llm` re-solved; ~420 are reading/
+  listening stems whose passage was on a previous screen/audio → keyed as best guesses with `conf:'low',passage_missing:true`),
+  417 open video prompts drafted (167 read-aloud passages left unkeyed so they are READ; Hallo's open-vs-read test is now
+  `presolve.is_open_spoken` — an instruction verb starting a sentence — because `is_open_prompt` fired on any '?' in a story
+  and missed "Tell a detailed story…"/"Pick a hobby…"), 101 writing prompts → body-only emails
+  (no `To:` line; `draft_email` reuses `body`). Tests: `test_hallo_presolved_replay.py`.
 
 ## Interview Scheduler & Responsible Cabinet (`backend/interviews/`)
 Assign an incoming interview (`kind=interview` mail) into a free slot of a "responsible" (the human who attends as the persona).

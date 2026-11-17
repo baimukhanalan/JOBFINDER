@@ -143,7 +143,10 @@ def orc_job_ids(only: str | None = None, exclude: set | None = None) -> list[int
         # are honored + unit-testable, and Alorica's fetch is byte-identical to before.
         cur.execute("SELECT id, title, source FROM mass_hiring_jobs "
                     "WHERE source = ANY(%s) AND active "
-                    "ORDER BY (source <> 'alorica'), id", (list(_ORC_SOURCES),))
+                    # Alorica moved its board to the Bling platform (non-Oracle apply_url) — only an
+                    # actual Oracle CX page can be driven by OracleORCStrategy.
+                    "AND apply_url ILIKE %s "
+                    "ORDER BY (source <> 'alorica'), id", (list(_ORC_SOURCES), "%oraclecloud.com%"))
         for jid, title, source in cur.fetchall():
             src = (source or "").lower()
             if src not in live:

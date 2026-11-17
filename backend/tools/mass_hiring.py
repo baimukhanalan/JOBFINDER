@@ -322,7 +322,7 @@ def comp_type(title: str, category: str | None) -> str:
 # 'blocked'      = a mandatory human video/voice/VJT assessment gates the application.
 # unmapped (aggregators remotive/himalayas/remoteok, mixed ATS) -> 'unknown'.
 _AUTO_STATUS = {
-    "maximus": "auto", "alorica": "auto",
+    "maximus": "auto", "alorica": "needs_laptop",   # alorica: Bling board, ORC lane N/A
     # Hilton = Oracle ORC (same ATS as Alorica) but a DIFFERENT tenant → collect-first: a per-tenant
     # screener verify pass + broadening orc_recon.orc_job_ids past source='alorica' are needed before
     # it's driven, so keep 'needs_laptop' (no misleading «Авто» badge; no lane auto-picks it).
@@ -593,6 +593,16 @@ def upsert_jobs(rows: list[dict]) -> int:
     upd = ",".join(
         (f"{c}=COALESCE(EXCLUDED.{c},mass_hiring_jobs.{c})" if c in _PAY else f"{c}=EXCLUDED.{c}")
         for c in _COLS if c not in ("source", "source_id", "first_seen"))
+    for r in rows:
+        # salary_* is NUMERIC(10,2): one garbage value (a parsed phone/zip/req-id) overflowed it and
+        # aborted the WHOLE collect transaction (every source lost). Drop out-of-range pay instead.
+        for c in ("salary_min", "salary_max"):
+            v = r.get(c)
+            try:
+                if v is not None and not (0 <= float(v) < 10_000_000):
+                    r[c] = None
+            except (TypeError, ValueError):
+                r[c] = None
     with _cur(dict_rows=False) as cur:
         for r in rows:
             cur.execute(
@@ -862,40 +872,82 @@ def fetch_conduent() -> list[dict]:
     return rows
 
 
+# Alorica — moved OFF Oracle Recruiting Cloud (~2026-09-24) onto the "Bling" hiring platform.
+# alorica.com/careers now links `alorica-hire.bling-ai.com/alorica/career` (a React SPA); the old ORC
+# host fa-euxw-saasfaprod1 answers 503 HTML (→ the JSONDecodeError that zeroed the lane). The SPA's
+# board is ONE keyless JSON POST: `alorica-api.bling-ai.com/alorica-service/api/req/external/filter`
+# body {country:"united states", page:N (0-based), order, type:"external", language:"English"} →
+# data.{totalPages, requisitions[]}. Each req: id ("req<hash><MMDDYYYY>"), name, workType
+# (Remote|Onsite|Hybrid — STRUCTURED remote signal), location (an internal site label, e.g. "WAH Ops USA
+# - Region 1"), minSalary/maxSalary (hourly strings, often ""), startDate (ISO), jobRole (agent|
+# non-agent). Detail/apply page = `/alorica/career/jobs/<id>`. NOT an Oracle page any more, so the ORC
+# apply lane must not drive these rows (orc_recon.orc_job_ids keeps only oraclecloud apply_urls) →
+# auto_status 'needs_laptop' (collect-first) until a Bling apply lane exists.
+_ALORICA_API = "https://alorica-api.bling-ai.com/alorica-service/api/req/external/filter"
+_ALORICA_SITE = "https://alorica-hire.bling-ai.com/alorica/career"
+
+
+def _alorica_pay(v) -> float | None:
+    try:
+        f = float(str(v).replace("$", "").replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+    return f if 0 < f < 1000 else None               # hourly; anything else is noise
+
+
+def _alorica_row(j: dict) -> dict | None:
+    """PURE decision for one Alorica Bling requisition (network-free, unit-tested). The query is
+    already US-scoped; keep only workType=Remote (structured — Onsite/Hybrid veto even if the title
+    says remote) + the `categorize()` entry gate (via `_mk_row`)."""
+    jid = j.get("id")
+    title = (j.get("name") or "").strip()
+    if not (jid and title):
+        return None
+    if (j.get("workType") or "").strip().lower() != "remote":
+        return None
+    lo, hi = _alorica_pay(j.get("minSalary")), _alorica_pay(j.get("maxSalary"))
+    raw = None
+    if lo or hi:
+        raw = f"${lo or hi:g}/hr" if (lo == hi or not (lo and hi)) else f"${lo:g}-${hi:g}/hr"
+    site = (j.get("location") or "").strip()
+    loc = f"Remote ({site}), United States" if site else "Remote, United States"
+    return _mk_row("alorica", jid, "Alorica", title, loc, f"{_ALORICA_SITE}/jobs/{jid}",
+                   salary_raw=raw, salary_min=lo, salary_max=hi or lo,
+                   employment_type=j.get("employmentType") or None,
+                   posted_at=_iso_epoch(j.get("startDate")))
+
+
 def fetch_alorica() -> list[dict]:
-    """Alorica — Oracle Recruiting Cloud (ORC). Plain GET, paginate offset. Work-at-home CSR."""
-    rows, offset, limit = [], 0, 50
-    host = "fa-euxw-saasfaprod1.fa.ocs.oraclecloud.com"
-    total = None
-    while offset < 600:
-        url = (f"https://{host}/hcmRestApi/resources/latest/recruitingCEJobRequisitions"
-               "?onlyData=true&expand=requisitionList.secondaryLocations,flexFieldsFacet.values"
-               f"&finder=findReqs;siteNumber=CX_1,limit={limit},offset={offset},"
-               "sortBy=POSTING_DATES_DESC,keyword=%22customer%22")
+    """Alorica — Bling hiring platform JSON board (US, remote-filtered client-side)."""
+    rows: list[dict] = []
+    seen: set = set()
+    hdr = {"User-Agent": _BROWSER_UA, "Content-Type": "application/json",
+           "Accept": "application/json", "Origin": "https://alorica-hire.bling-ai.com",
+           "Referer": _ALORICA_SITE}
+    pages = None
+    page = 0
+    while page < 40:
+        body = {"country": "united states", "page": page, "order": "descending",
+                "type": "external", "language": "English"}
         try:
-            r = httpx.get(url, timeout=30, headers={**_UA, "Accept": "application/json"})
-            it = (r.json().get("items") or [{}])[0]
-            reqs = it.get("requisitionList") or []
-            total = it.get("TotalJobsCount", total)
+            r = httpx.post(_ALORICA_API, json=body, headers=hdr, timeout=30)
+            d = r.json().get("data") or {}
+            reqs = d.get("requisitions") or []
+            pages = d.get("totalPages", pages)
         except Exception as e:
-            print(f"[alorica offset={offset}] {type(e).__name__}: {e}", file=sys.stderr)
+            print(f"[alorica page={page}] {type(e).__name__}: {e}", file=sys.stderr)
             break
         if not reqs:
             break
         for j in reqs:
-            loc = j.get("PrimaryLocation") or ""
-            if (j.get("PrimaryLocationCountry") or "").upper() != "US":
+            if j.get("id") in seen:
                 continue
-            # remote if the title/location says so, OR it's a bare-country (national) posting
-            if not (_is_remote(j.get("Title"), loc) or loc.strip().lower() in ("united states", "us")):
-                continue
-            row = _mk_row("alorica", j.get("Id"), "Alorica", j.get("Title"), loc or "United States",
-                          f"https://{host}/hcmUI/CandidateExperience/en/sites/CX_1/job/{j.get('Id')}",
-                          posted_at=_iso_epoch(j.get("PostedDate")))
+            seen.add(j.get("id"))
+            row = _alorica_row(j)
             if row:
                 rows.append(row)
-        offset += limit
-        if total is not None and offset >= total:
+        page += 1
+        if isinstance(pages, int) and page >= pages:
             break
     return rows
 
@@ -1567,6 +1619,11 @@ def _maximus_params(props: dict) -> dict:
         v = props.get(k)
         p[k] = ("true" if v else "false") if isinstance(v, bool) else ("" if v is None else v)
     for k in _MAXIMUS_BLOBS:
+        # Only forward a link-config blob the widget ACTUALLY carries. Avature dropped
+        # `conditionalLinkConfig` from the JobList props (~2026-09-24) and a fabricated `{}` for a
+        # key the widget doesn't define makes _portalList HTTP 500 (the whole lane collected 0 rows).
+        if k not in props:
+            continue
         v = props.get(k)
         p[k] = _json.dumps(v if v is not None else {}, separators=(",", ":"))
     if not p.get("searchMode"):

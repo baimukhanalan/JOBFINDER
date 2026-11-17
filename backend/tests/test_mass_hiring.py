@@ -1917,3 +1917,56 @@ def test_experian_us_remote_bdr_is_kept():
 def test_new_keyless_sources_are_collect_first():
     for s in ("instacart", "instacart_ca", "affirm", "ramp", "kin", "wealthfront", "experian"):
         assert mh.auto_status(s) == "needs_laptop"
+
+
+# ---- Maximus _portalList params (2026-11-17 fix) ---------------------------------
+# Avature dropped `conditionalLinkConfig` from the JobList widget props; sending a fabricated `{}`
+# for it made _portalList HTTP 500 → the lane collected 0 rows for ~2 months.
+
+def test_maximus_params_omits_blob_absent_from_props():
+    props = {"uuid": "u", "qtvc": "t", "listType": "JobList", "links": {"$detailLink": {}},
+             "dynamicValueConfigs": [], "firstColumnLinks": {"enabled": True},
+             "additionalColumnLinks": {"enabled": True}, "recordIdContextValues": [1]}
+    p = mh._maximus_params(props)
+    assert "conditionalLinkConfig" not in p
+    assert p["dynamicValueConfigs"] == "[]"
+    assert p["links"] == '{"$detailLink":{}}'
+    assert "recordIdContextValues" not in p          # context keys still never forwarded
+    assert p["qtvc"] == "t" and p["uuid"] == "u"
+
+
+def test_maximus_params_forwards_blob_when_present():
+    p = mh._maximus_params({"uuid": "u", "qtvc": "t", "conditionalLinkConfig": {"a": 1}})
+    assert p["conditionalLinkConfig"] == '{"a":1}'
+
+
+# ---- Alorica (Bling platform, moved off Oracle ORC ~2026-09-24) -------------------
+
+def _al(name, work="Remote", lo="16.00", hi="16.00", loc="WAH Ops USA - Region 1", jid="reqABC09302026"):
+    return {"id": jid, "name": name, "workType": work, "minSalary": lo, "maxSalary": hi,
+            "location": loc, "startDate": "2026-09-30T00:00:00.000+00:00",
+            "employmentType": "Fulltime-Regular", "jobRole": "agent"}
+
+
+def test_alorica_remote_csr_is_kept_with_hourly_pay():
+    row = mh._alorica_row(_al("Work-At-Home Customer Service Agent"))
+    assert row is not None
+    assert row["source"] == "alorica"
+    assert row["apply_url"].endswith("/alorica/career/jobs/reqABC09302026")
+    assert row["salary_min"] == 16.0 and row["salary_max"] == 16.0
+    assert row["salary_raw"] == "$16/hr"
+    assert row["us_eligible"] is True
+    assert row["posted_at"] > 0
+    assert row["auto_status"] == "needs_laptop"      # not an Oracle page → ORC lane must not drive it
+
+
+def test_alorica_onsite_and_hybrid_are_dropped_even_with_remote_title():
+    assert mh._alorica_row(_al("Customer Service Representative", work="Onsite")) is None
+    assert mh._alorica_row(_al("Remote Customer Service Representative", work="Hybrid")) is None
+
+
+def test_alorica_blank_pay_and_senior_and_missing_id():
+    row = mh._alorica_row(_al("Remote Healthcare Customer Service Representative", lo="", hi=""))
+    assert row is not None and row["salary_min"] is None and row["salary_raw"] is None
+    assert mh._alorica_row(_al("Chief Medical Officer, Healthcare Global Practice")) is None
+    assert mh._alorica_row(_al("Work-At-Home Customer Service Agent", jid="")) is None

@@ -115,6 +115,27 @@ _IMG_REF_RE = re.compile(
     r"the (diagram|figure|table|graph|chart|image|sign) (shows|lists|below|above|given|displays)", re.I)
 
 
+async def _open_prompt_answer(platform: str, q: str, mailbox: str = "") -> str:
+    """For an OPEN spoken/video prompt with no prepared answer, draft a short first-person answer with
+    the local model and cache it as the item's answer_key (replayed on a recurrence). Returns "" for a
+    read-aloud passage or when drafting fails (caller then speaks the shown text)."""
+    if platform != "hallo" or not answer_key.is_open_prompt(q):     # Hallo-scoped (other lanes unchanged)
+        return ""
+    try:
+        txt = await answer_key.spoken_answer(q)
+    except Exception:
+        txt = None
+    if not txt:
+        return ""
+    try:
+        bank.set_answer(platform, q, [], {"text": txt, "index": None, "source": "live_llm_spoken",
+                                          "needs_vision": False, "ts": bank._now()})
+    except Exception:
+        pass
+    logger.info("[%s] spoken answer drafted (%d words) for %r", mailbox, len(txt.split()), q[:60])
+    return txt
+
+
 def classify(item: dict) -> tuple[str, bool]:
     """Return (item_type, is_ability). is_ability = a cognitive/knowledge item (right answer)."""
     opts = [o.get("text", "") for o in (item.get("options") or [])]
@@ -707,22 +728,32 @@ async def harvest_one(url: str, mailbox: str, adapter, *, max_items: int = 320,
             async def _aud_sink(resp):
                 try:
                     u = resp.url
-                    if "SpeechAssessmentBank" not in u:
-                        return
                     base = u.split("?")[0]
-                    if not (base.lower().endswith((".mp3", ".wav"))
-                            or "audio" in (resp.headers or {}).get("content-type", "")):
+                    ctype = (resp.headers or {}).get("content-type", "")
+                    if "SpeechAssessmentBank" in u:
+                        if not (base.lower().endswith((".mp3", ".wav")) or "audio" in ctype):
+                            return
+                    elif adapter.platform == "hallo":
+                        # Hallo's LISTENING passage is a plain audio file (not the AMCAT bank host) —
+                        # capture it so the comprehension questions are solved WITH the transcript
+                        # instead of blind from the question text.
+                        if not (ctype.startswith("audio/")
+                                or base.lower().endswith((".mp3", ".wav", ".m4a", ".ogg", ".aac"))):
+                            return
+                    else:
                         return
                     if base in _seen_aud:
                         return
                     body = await resp.body()
-                    if not body or len(body) < 800:
-                        return
+                    if not body or len(body) < (10000 if adapter.platform == "hallo" else 800):
+                        return                   # (Hallo: skip the UI beep / non-speech blips)
                     _seen_aud.add(base)
                     fn = os.path.join(res["_audiodir"], hashlib.sha1(base.encode()).hexdigest()[:16] + ".mp3")
                     with open(fn, "wb") as w:
                         w.write(body)
                     res["_latest_aud"] = fn      # newest captured audio = the listen-repeat sentence to echo
+                    if adapter.platform == "hallo":
+                        logger.info("[hallo] captured listening audio %s (%d bytes, %s)", base[-60:], len(body), ctype)
                 except Exception:
                     pass
 
@@ -851,6 +882,8 @@ async def harvest_one(url: str, mailbox: str, adapter, *, max_items: int = 320,
                             prepared = bank.answer_for(adapter.platform, q, [])
                             if prepared and (prepared.get("text") or "").strip():
                                 say = prepared["text"].strip()
+                            elif not item.get("_walk_only") and answer_key.is_open_prompt(q):
+                                say = (await _open_prompt_answer(adapter.platform, q, mailbox)) or q.strip()
                             elif not item.get("_walk_only"):
                                 say = (q or "").strip() or None                     # read-aloud
                             elif asr.available():
@@ -861,7 +894,11 @@ async def harvest_one(url: str, mailbox: str, adapter, *, max_items: int = 320,
                             # speech_wav_for CACHES the clip content-addressed, so a recurring question
                             # replays the stored file with no regeneration and no latency.
                             if say and len(say) >= 4:
-                                say_wav = assets.speech_wav_for(((say.strip() + ". ") * 2).strip())
+                                # a full answer / passage is spoken ONCE (handle_speaking waits one pass);
+                                # a short echo is doubled so it spans the record window
+                                _once = adapter.platform == "hallo" and len(say.split()) >= 25
+                                say_wav = assets.speech_wav_for(say.strip() if _once
+                                                                else ((say.strip() + ". ") * 2).strip())
                         if await adapter.handle_speaking(page, mic_say_wav=say_wav):
                             await page.wait_for_timeout(1500)
                             continue
@@ -885,9 +922,15 @@ async def harvest_one(url: str, mailbox: str, adapter, *, max_items: int = 320,
                             prepared = bank.answer_for(adapter.platform, q, [])
                             say = (prepared.get("text") or "").strip() if prepared else ""
                             if not say:
-                                say = (q or "").strip()
-                            if say and len(say) >= 4:
-                                say_wav = assets.speech_wav_for(((say.strip() + ". ") * 2).strip())
+                                say = await _open_prompt_answer(adapter.platform, q, mailbox)
+                            if say:                                        # a full answer: speak once
+                                say_wav = assets.speech_wav_for(
+                                    say if adapter.platform == "hallo" else ((say + ". ") * 2).strip())
+                            else:
+                                say = (q or "").strip()                    # read-aloud passage
+                                if len(say) >= 4:
+                                    say_wav = assets.speech_wav_for(
+                                        say if adapter.platform == "hallo" else ((say + ". ") * 2).strip())
                         if await adapter.handle_speaking(page, record_secs=4.0, mic_say_wav=say_wav):
                             await page.wait_for_timeout(1500)
                             continue
@@ -976,12 +1019,20 @@ async def harvest_one(url: str, mailbox: str, adapter, *, max_items: int = 320,
                     # text-only key is unreliable — transcribe the just-played clip and solve WITH it.
                     listen_ctx = None
                     if (not harvest_random and not has_img and res.get("_latest_aud") and asr.available()
-                            and (item_type == "listening" or item.get("has_audio")
+                            and (item_type == "listening" or item.get("has_audio") or item.get("_listen_ctx")
                                  or re.search(r"\b(you (?:hear|heard)|conversation|dialogu?e|the call|"
                                               r"caller|customer'?s? call|the speaker|according to the "
-                                              r"(?:audio|recording|conversation))\b", q, re.I))):
+                                              r"(?:audio|recording|conversation))\b", q, re.I)
+                                 or (adapter.platform == "hallo"
+                                     and re.match(r"\s*question \d+\s*-", q, re.I)
+                                     and re.search(r"\b(narrator|the paragraph|the passage|the speaker)\b",
+                                                   q, re.I)))):
                         try:
-                            dlg = asr.transcribe(res["_latest_aud"])
+                            _txc = res.setdefault("_tx_cache", {})     # one clip → many questions: ASR once
+                            _ap = res["_latest_aud"]
+                            if _ap not in _txc:
+                                _txc[_ap] = asr.transcribe(_ap)
+                            dlg = _txc[_ap]
                             listen_ctx = dlg if (dlg and len(dlg) > 20) else None
                         except Exception:
                             listen_ctx = None

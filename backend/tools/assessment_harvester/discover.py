@@ -41,8 +41,14 @@ MATCHERS: dict[str, dict] = {
     # URL-ENCODED inside an AWS-tracking (awstrack.me) wrapper, so match the encoded app.hallo.ai
     # ai-assessment target up to its token and UNQUOTE it to the navigable app.hallo.ai URL.
     "hallo": {
-        "where": ("from_email ILIKE '%%hallo.ai%%' AND coalesce(outbound,false)=false"),
-        "link_re": re.compile(r"https(?::|%3A)%2F%2Fapp\.hallo\.ai%2F[^\s\"'<>\\)]*?ai-assessment%2F[A-Za-z0-9]+"),
+        # Since 2026-10-05 TP sends the Hallo invite + its reminders FROM teleperformance.com (subjects
+        # "Complete your TP hiring assessment" / "Your career is just a few steps away…" / "Final chance
+        # to complete your assessment…" / "Don't let a great opportunity…") with a PLAIN app.hallo.ai link.
+        # Matching only the hallo.ai sender silently dropped every invite (0 Hallo passes Oct→Nov).
+        "where": ("coalesce(outbound,false)=false AND (from_email ILIKE '%%hallo.ai%%' OR "
+                  "(from_email ILIKE '%%teleperformance%%' AND from_email NOT ILIKE '%%icims%%'))"),
+        "link_re": re.compile(r"https(?::|%3A)(?://|%2F%2F)app\.hallo\.ai(?:/|%2F)[^\s\"'<>\\)]*?"
+                              r"ai-assessment(?:/|%2F)[A-Za-z0-9]+"),
         "unquote": True,
     },
 }
@@ -97,19 +103,25 @@ def discover(platform: str, *, limit: int | None = None, include_done: bool = Fa
     m = MATCHERS.get(platform)
     if not m:
         raise ValueError(f"unknown platform {platform!r}")
-    sql = (f"SELECT DISTINCT ON (mailbox) mailbox, path, date_ts FROM mail_index "
-           f"WHERE {m['where']} ORDER BY mailbox, date_ts DESC")
+    # NOT `DISTINCT ON (mailbox)`: a sender may mail non-invite notices too (TP's newest mail per
+    # persona is often a reminder/marketing blast without the link) — walk each mailbox's mails
+    # newest-first and take the first one that actually carries an assessment link.
+    sql = (f"SELECT mailbox, path, date_ts FROM mail_index "
+           f"WHERE {m['where']} ORDER BY date_ts DESC")
     rows = []
     with mail_db.conn() as c, c.cursor() as cur:
         cur.execute(sql)
         rows = cur.fetchall()
-    rows.sort(key=lambda r: r[2] or 0, reverse=True)  # newest invite first across mailboxes
     state = load_state()
     out: list[tuple[str, str]] = []
+    resolved: set[str] = set()
     for mailbox, path, _ts in rows:
+        if mailbox in resolved:
+            continue
         url = link_from_path(path, m["link_re"], unquote=m.get("unquote", False))
         if not url:
             continue
+        resolved.add(mailbox)
         # Any recorded state means this token was already ATTEMPTED. Single-use assessment tokens go
         # terminal ("already completed/submitted") once opened, so a burned one is dead regardless of
         # HOW the attempt ended — never re-serve it (the runner records a compound status like

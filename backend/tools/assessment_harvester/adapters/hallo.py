@@ -17,6 +17,7 @@ battery. Requires the persistent camera_daemon (a live /dev/video0) + mic.ensure
 from __future__ import annotations
 
 import logging
+import asyncio
 import os
 import re
 import subprocess
@@ -403,23 +404,58 @@ class HalloAdapter(Adapter):
             # A transient proctoring "OK/Appeal" modal (or a Start click that raced the render) can
             # leave "Start" showing and NO Retry → dismiss the modal (OK, NEVER Appeal) and re-click
             # Start until Retry appears. ~4 attempts × ~12s.
-            got_retry = False
-            for _attempt in range(4):
-                await self._ok_modal(page)           # clear an OK/Appeal proctor modal if present
-                await self._click(page, "Start", 2500)
-                for _ in range(8):                   # up to ~12s per attempt
-                    await page.wait_for_timeout(1500)
-                    try:
-                        got_retry = await page.evaluate(
-                            "() => [...document.querySelectorAll('button')].some("
-                            "b => /^retry$/i.test((b.innerText||'').trim()))")
-                    except Exception:
-                        got_retry = False
-                    if got_retry:
-                        break
+            # The device-check page is CPU-heavy (camera/mic/proctoring JS); under host load every
+            # Playwright role query (get_by_role → accessible-name scan) takes seconds, and the old loop
+            # ran ~9 of them per 1.5s poll (an _ok_modal sweep each poll) → 5-15 min stalls with Start
+            # never clicked (live 2026-11-17). Use ONE cheap DOM probe per poll; only sweep for a modal
+            # when the probe actually sees a modal-type button.
+            _probe = r"""() => { const bs=[...document.querySelectorAll('button')];
+                const t = b => (b.innerText||'').trim();
+                const st = bs.find(b => /^start$/i.test(t(b)));
+                return {retry: bs.some(b => /^retry$/i.test(t(b))),
+                        start: st ? !st.disabled : null,
+                        modal: bs.some(b => /^(ok|okay|got it|dismiss|close|try again|retake)$/i.test(t(b)))}; }"""
+
+            async def _state():
+                try:
+                    return await asyncio.wait_for(page.evaluate(_probe), 20)
+                except Exception:
+                    return {}
+            st = {}
+            for _ in range(40):                      # wait (≤~2 min) for the sentences to load + Start to enable
+                st = await _state()
+                if st.get("retry") or st.get("start"):
+                    break
+                if st.get("modal"):
                     await self._ok_modal(page)
+                await page.wait_for_timeout(1500)
+            logger.info("[hallo] device-check start state: %s", st)
+            got_retry = bool(st.get("retry"))
+            for _attempt in range(4):
                 if got_retry:
                     break
+                if st.get("modal"):
+                    await self._ok_modal(page)       # clear an OK/Appeal proctor modal if present
+                # JS click first (one cheap DOM call); the role-locator click needs accessible-name +
+                # actionability checks that crawl on this page under load. Fallback to the real click.
+                try:
+                    clicked = await asyncio.wait_for(page.evaluate(
+                        "() => { const b=[...document.querySelectorAll('button')].find(x => "
+                        "/^start$/i.test((x.innerText||'').trim()) && !x.disabled); "
+                        "if (b) { b.click(); return true; } return false; }"), 20)
+                except Exception:
+                    clicked = False
+                if not clicked:
+                    clicked = await self._click(page, "Start", 2500)
+                logger.info("[hallo] device-check: Start clicked=%s (attempt %d)", clicked, _attempt + 1)
+                for _ in range(10):                  # up to ~15s per attempt
+                    await page.wait_for_timeout(1500)
+                    st = await _state()
+                    got_retry = bool(st.get("retry"))
+                    if got_retry:
+                        break
+                    if st.get("modal"):
+                        await self._ok_modal(page)
             logger.info("[hallo] device-check recording test: retry_seen=%s", got_retry)
             # (b) tick the recording/AI proctoring consent
             await self._tick_all(page)
@@ -521,6 +557,45 @@ class HalloAdapter(Adapter):
     # are picked. The icons aren't text/radio options, so the core reads 0 options -> stuck.
     _BEST_WORST_RE = re.compile(r"best.{0,12}worst", re.I)
 
+    async def _vision_card(self, page, n: int) -> int | None:
+        """Best-effort VISION solve of a cognitive figure page (n answer cards, left→right / top→bottom).
+        Uses the harvester's vision-solver cascade; None when no solver is available or it fails."""
+        if os.getenv("HALLO_VISION", "1") == "0":
+            return None
+        try:
+            import asyncio as _aio
+            import tempfile
+            from backend.tools.assessment_harvester import (anthropic_solver, claude_cli_solver,
+                                                            openai_solver, openrouter_solver)
+            solvers = [s for s in (claude_cli_solver, openrouter_solver, anthropic_solver, openai_solver)
+                       if s.available()]
+            if not solvers:
+                return None
+            try:
+                q = (await page.inner_text("body", timeout=1500))[:600]
+            except Exception:
+                q = ""
+            tmp = os.path.join(tempfile.gettempdir(), f"hallo_vis_{os.getpid()}.png")
+            await page.screenshot(path=tmp)
+            idx = None
+            for solver in solvers:
+                try:
+                    idx = await _aio.wait_for(_aio.to_thread(
+                        solver.solve_vision_mcq, tmp, n,
+                        "Figure-pattern reasoning item. The answer choices are the " + str(n) +
+                        " cards shown (numbered left to right, top to bottom). " + q,
+                        bool(re.search(r"does\s+not\s+follow|odd\s+one", q, re.I))), 60)
+                except Exception:
+                    idx = None
+                if idx is not None and 0 <= idx < n:
+                    logger.info("[hallo] cognitive figure: vision (%s) picks card %d/%d",
+                                solver.__name__.rsplit(".", 1)[-1], idx + 1, n)
+                    return idx
+            return None
+        except Exception as e:
+            logger.info("[hallo] vision card err: %s", str(e)[:80])
+            return None
+
     async def _pick_figure_and_next(self, page) -> bool:
         """On a cognitive IMAGE-choice page, click one answer card to enable the disabled Next, then
         advance. SELF-CORRECTING: tries candidate cards until Next actually enables (so clicking a
@@ -554,6 +629,11 @@ class HalloAdapter(Adapter):
             return False
         start = getattr(self, "_cog_pick", 0) % n
         self._cog_pick = start + 1
+        # VISION first (same solver cascade as Harver's figural items): screenshot the puzzle and ask
+        # which card completes it; try that card first, then the rotating fallback.
+        vis = await self._vision_card(page, n)
+        if vis is not None:
+            start = vis
         order = list(range(start, n)) + list(range(0, start))
         for idx in order:
             try:
@@ -568,12 +648,16 @@ class HalloAdapter(Adapter):
             try:
                 nxt = await page.evaluate(
                     "() => { const b=[...document.querySelectorAll('button')]"
-                    ".find(x=>/^(next|submit)$/i.test((x.innerText||'').trim())); return b?!b.disabled:false; }")
+                    ".find(x=>/^(next|submit|finish)$/i.test((x.innerText||'').trim())); return b?!b.disabled:false; }")
             except Exception:
                 nxt = False
             if nxt:
                 logger.info("[hallo] cognitive figure: card %d/%d enabled Next", idx + 1, n)
-                if await self._click(page, "Next", 1500) or await self._click(page, "Submit", 1500):
+                # the LAST figure of the set carries "Finish" (→ the submit-confirm modal, committed by
+                # advance()); without it the set's final answer was never given → Finish stayed disabled
+                # → rewind loop re-answering the whole set.
+                if (await self._click(page, "Next", 1500) or await self._click(page, "Submit", 1500)
+                        or await self._click(page, "Finish", 1500)):
                     await page.wait_for_timeout(900)
                     return True
         return False
@@ -668,6 +752,14 @@ class HalloAdapter(Adapter):
                         return True
             except Exception:
                 pass
+            try:                              # local-model fallback (strong solver unfunded/unavailable)
+                from backend.tools.assessment_harvester import answer_key as _ak
+                bw = await _ak.best_worst(scenario, texts)
+                if bw is not None and await _try(bw[0], bw[1]):
+                    logger.info("[hallo] sales best/worst SOLVED (local model) best=%d worst=%d", bw[0], bw[1])
+                    return True
+            except Exception:
+                pass
         pairs = [(b, w) for b in range(n) for w in range(n) if b != w]
         start = getattr(self, "_bw_pick", 0) % len(pairs)
         self._bw_pick = start + 1
@@ -714,7 +806,14 @@ class HalloAdapter(Adapter):
                 " return {finDisabled: b? b.disabled : null, back: !!bk}; }")
         except Exception:
             fin = {"finDisabled": None, "back": False}
-        if fin.get("finDisabled") and fin.get("back"):
+        # NOT on a cognitive-figure / best-worst page: its LAST item shows Finish[disabled] simply because that
+        # figure isn't answered yet — _pick_figure_and_next (below) answers it + clicks Finish. Rewinding
+        # there looped the whole set (live 2026-11-17: 4 rewinds re-answering 6 figures each).
+        # Same for the best/worst SJT set (its Q8-of-8 Finish stayed disabled → the set out-waited its
+        # ~8-min timer with the last answer never given, live 2026-11-17 screenshot).
+        _cog_page = "time left" in body and bool(self._COG_FIG_RE.search(body)
+                                                 or self._BEST_WORST_RE.search(body))
+        if fin.get("finDisabled") and fin.get("back") and not _cog_page:
             self._rewinds = getattr(self, "_rewinds", 0) + 1
             if self._rewinds <= 4:
                 logger.info("[hallo] listening Finish disabled — rewinding to Q1 (rewind #%d)", self._rewinds)
@@ -898,6 +997,31 @@ class HalloAdapter(Adapter):
             item["has_mic"] = item["has_textarea"] = item["has_audio"] = item["has_video"] = False
             item["qimgs"] = []
             return item
+        # OPEN RESPONSE (Speaking/Video): the generic reader sometimes takes the footer "*Note: Please
+        # keep your eyes on the screen…" as the question, so the real prompt ("Describe your home and…",
+        # shown under "Answer the question in English (US)") was never answered (live 2026-11-17). Pull
+        # the prompt line from the page text.
+        if re.match(r"\s*\*?\s*note:", item.get("question") or "", re.I) and "answer the question" in body:
+            try:
+                raw = await page.inner_text("body", timeout=1500)
+            except Exception:
+                raw = ""
+            m = re.search(r"answer the question[^\n]*\n+\s*([^\n]{12,600})", raw, re.I)
+            if m and not re.match(r"\s*\*?\s*note:", m.group(1), re.I):
+                item = dict(item)
+                item["question"] = m.group(1).strip()
+        # TYPING SPEED TEST ("Typing speed test", a word strip + one input + a "Words: N" counter). The
+        # page also carries the proctor face-cam <video> + a mic, so the generic reader classified it as
+        # a VIDEO item → handle_speaking talked into the mic and the test timed out at "Words: 0"
+        # (live screenshot 2026-11-17). Re-label it a typing item so the core routes it to
+        # handle_typing, which types the shown words at human speed (_drive_typing_speed).
+        if "typing speed test" in body:
+            item = dict(item)
+            item["options"] = []
+            item["has_mic"] = item["has_audio"] = item["has_video"] = False
+            item["has_textarea"] = True
+            item["qimgs"] = []
+            return item
         # LISTENING module: a PERSISTENT "Write your notes here while listening" scratch textarea makes
         # the generic reader classify the whole page as a typing test → the core churn-types the notes.
         # Suppress that textarea when there are no real answerable options, so the page is a transition
@@ -922,6 +1046,8 @@ class HalloAdapter(Adapter):
                 audio_playing = False
             if audio_playing:
                 item["options"] = []
+            else:
+                item["_listen_ctx"] = True          # core: solve WITH the passage transcript
         # Loop diagnostic: when the SAME question is read repeatedly (the last-of-comprehension Q5 that
         # never advances — a PAGINATED module: Q1..Q4 advance on Next, Q5 has a different forward), dump
         # THAT page's controls + a screenshot ONCE to reveal its real submit/forward control.
@@ -952,6 +1078,9 @@ class HalloAdapter(Adapter):
             body = (await page.inner_text("body", timeout=2000)).lower()
         except Exception:
             body = ""
+        if "typing speed test" in body:
+            await self._drive_typing_speed(page)
+            return True
         if "write your notes" in body or "listen carefully to the content" in body:
             for _ in range(30):     # up to ~90s for the audio to finish + the question to appear
                 try:
@@ -963,6 +1092,125 @@ class HalloAdapter(Adapter):
                 await page.wait_for_timeout(3000)
             return True
         return await super().handle_typing(page, text)
+
+    _TYPING_STATE_JS = r"""() => {
+      const vis = e => { const r=e.getBoundingClientRect(); const s=getComputedStyle(e);
+        return r.width>2 && r.height>2 && s.visibility!=='hidden' && s.display!=='none'; };
+      const inp = [...document.querySelectorAll('input[type=text], input:not([type]), textarea')]
+        .filter(vis).filter(e => e.getBoundingClientRect().width >= 200)[0];
+      if (!inp) return {ok:false};
+      const ir = inp.getBoundingClientRect();
+      const tr = c => { const m=(c||'').match(/rgba?\(([^)]+)\)/); if(!m) return true;
+        const p=m[1].split(',').map(x=>parseFloat(x)); if (p.length===4 && p[3]===0) return true;
+        return p[0]>=250 && p[1]>=250 && p[2]>=250; };
+      const leaves = [...document.querySelectorAll('span,div,p')].filter(e =>
+        e.children.length===0 && vis(e)).filter(e => {
+          const t=(e.textContent||'').trim(); const r=e.getBoundingClientRect();
+          return /^\S{1,30}$/.test(t) && r.bottom <= ir.top + 2 && r.top >= ir.top - 400 &&
+                 r.left >= ir.left - 40 && r.right <= ir.right + 40; });
+      leaves.sort((a,b)=>{ const ra=a.getBoundingClientRect(), rb=b.getBoundingClientRect();
+        return Math.abs(ra.top-rb.top) > 8 ? ra.top-rb.top : ra.left-rb.left; });
+      let cur = -1;
+      for (let i=0;i<leaves.length;i++){ const e=leaves[i];
+        let n=e; for (let k=0;k<2 && n;k++){ if (!tr(getComputedStyle(n).backgroundColor)) { cur=i; break; } n=n.parentElement; }
+        if (cur>=0) break; }
+      return {ok:true, words: leaves.map(e=>(e.textContent||'').trim()), cur, value: inp.value||''};
+    }"""
+
+    async def _drive_typing_speed(self, page) -> None:
+        """Drive Hallo's "Typing speed test": a strip of words (the CURRENT word highlighted) above one
+        input; typing a word + space advances the highlight and bumps "Words: N". Type each current word
+        with REAL keystrokes at a steady human pace (~55-65 WPM, no errors) until the test leaves the
+        page (its own timer ends it) or a hard budget runs out. Tolerant: if no highlight is detectable
+        it walks the shown words in order."""
+        import random, time
+        try:
+            await page.evaluate("() => { const e=[...document.querySelectorAll('input[type=text], "
+                                "input:not([type]), textarea')].find(x => x.getBoundingClientRect()"
+                                ".width >= 200); if (e) { e.focus(); e.click(); } }")
+        except Exception:
+            pass
+        t0 = time.time()
+        counter = "?"
+        typed = 0
+        my_i = 0
+        last_sig = None
+        stall = 0
+        while time.time() - t0 < float(os.getenv("HALLO_TYPING_BUDGET", "150")):
+            try:
+                body = (await page.inner_text("body", timeout=2000)).lower()
+            except Exception:
+                body = ""
+            if "typing speed test" not in body:
+                break
+            _m = re.search(r"words:\s*(\d+)", body)
+            if _m:
+                counter = _m.group(1)
+            try:
+                st = await page.evaluate(self._TYPING_STATE_JS)
+            except Exception:
+                st = {"ok": False}
+            words = (st or {}).get("words") or []
+            if not st.get("ok") or not words:
+                # INSTRUCTIONS page ("You'll be given a series of random words…" + a "Start Test"
+                # button, no input yet) — start the test, then keep driving in this same call.
+                try:
+                    started = await asyncio.wait_for(page.evaluate(
+                        "() => { const b=[...document.querySelectorAll('button')].find(x => "
+                        "/^(start test|start typing|start|begin)$/i.test((x.innerText||'').trim()) "
+                        "&& !x.disabled); if (b) { b.click(); return true; } return false; }"), 20)
+                except Exception:
+                    started = False
+                if started:
+                    logger.info("[hallo] typing speed test: clicked Start Test")
+                    await page.wait_for_timeout(2500)
+                    try:
+                        await page.evaluate("() => { const e=[...document.querySelectorAll("
+                                            "'input[type=text], input:not([type]), textarea')].find("
+                                            "x => x.getBoundingClientRect().width >= 200); "
+                                            "if (e) { e.focus(); e.click(); } }")
+                    except Exception:
+                        pass
+                    continue
+                await page.wait_for_timeout(1000)
+                stall += 1
+                if stall > 15:
+                    break
+                continue
+            cur = st.get("cur", -1)
+            if cur is not None and cur >= 0:
+                target = words[cur]
+                sig = (tuple(words), cur)
+                if sig == last_sig:          # highlight did not move after our word → fall back to order
+                    stall += 1
+                    target = words[min(my_i, len(words) - 1)]
+                    my_i += 1
+                else:
+                    stall = 0
+                last_sig = sig
+            else:
+                if my_i >= len(words):
+                    my_i = 0
+                target = words[my_i]
+                my_i += 1
+            if stall > 12:
+                break
+            try:
+                if st.get("value"):           # clear a stale partial word before typing the target
+                    await page.keyboard.press("Control+A")
+                    await page.keyboard.press("Backspace")
+                await page.keyboard.type(target, delay=random.randint(120, 165))
+                await page.keyboard.press("Space")
+                typed += 1
+            except Exception:
+                await page.wait_for_timeout(500)
+            await page.wait_for_timeout(random.randint(60, 180))
+        logger.info("[hallo] typing speed test: typed=%d words (page counter=%s) in %.0fs",
+                    typed, counter, time.time() - t0)
+        await page.wait_for_timeout(1500)
+        for rx in ("Next", "Continue", "Submit", "Done"):
+            if await self._click(page, rx, timeout=1500):
+                break
 
     async def handle_writex(self, page, email: dict) -> bool:
         """Fill the WriteX email THEN advance the Hallo writing module. Hallo's submit is a Next/Submit
@@ -991,8 +1239,19 @@ class HalloAdapter(Adapter):
         the recorder is done (the item advanced)."""
         self._start_mic_feed(mic_say_wav)
         try:
-            # let a few seconds of the answer record, then try to STOP early (the red circular button)
-            await page.wait_for_timeout(9000)
+            # let the answer record, then try to STOP early (the red circular button). Wait for ONE full
+            # pass of the spoken clip (a drafted answer / read-aloud passage runs 15-40s — stopping at a
+            # fixed 9s cut it mid-sentence), floored at 9s and capped at 90s (the open-response window is ~100-120s).
+            wait_ms = 9000
+            try:
+                if mic_say_wav and os.path.exists(mic_say_wav):
+                    import wave
+                    with wave.open(mic_say_wav, "rb") as w:
+                        dur = w.getnframes() / float(w.getframerate() or 1)
+                    wait_ms = int(max(9.0, min(dur + 1.5, 90.0)) * 1000)
+            except Exception:
+                pass
+            await page.wait_for_timeout(wait_ms)
             stopped = False
             for sel in ('[aria-label*="stop" i]', 'button:has-text("Stop")',
                         'button[class*="record" i]', 'button:has(svg)'):

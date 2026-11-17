@@ -25,7 +25,10 @@ INSTRUCTION = ("Compose an email response for the topic provided. Please ensure 
 # write-an-email topic). Deliberately narrow so a plain typing-SPEED test isn't misrouted here.
 _WRITEX_RE = re.compile(
     r"compose an email|write an email|email response for the topic|draft an email|"
-    r"reply to (the|this) email|compose your response", re.I)
+    r"reply to (the|this) email|compose your response|"
+    # Hallo's writing module: "Writing question: Write a friendly email / a message / a letter to ..."
+    # (the narrower phrases above missed these → the persona typed filler text instead of an answer)
+    r"\bwriting question\s*:|\bwrite (?:a|an) (?:\w+ ){0,2}(?:email|message|letter|note) to\b", re.I)
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 _MIN_WORDS = 30

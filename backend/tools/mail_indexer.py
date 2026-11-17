@@ -346,7 +346,13 @@ def _maybe_trigger_hallo(row, seen):
     # few steps away…") and the subject gate dropped ~4 of 6 variants. discover.py's ai-assessment
     # link_re is the real authority — harvest_runner exits without launching a browser when there is no
     # fresh token, so a non-invite hallo.ai mail is a cheap no-op.
-    if "hallo.ai" not in fe:
+    # Since 2026-10-05 TP sends the Hallo invite FROM teleperformance.com (not hallo.ai) — gating on
+    # the hallo.ai sender alone silently killed the whole lane. iCIMS (talent.icims.com) mail is the
+    # APPLY flow, not the assessment, so it's excluded.
+    subj = (row.get("subject") or "").lower()
+    tp_invite = ("teleperformance" in fe and "icims" not in fe
+                 and any(k in subj for k in ("assessment", "few steps away", "great opportunity")))
+    if "hallo.ai" not in fe and not tp_invite:
         return
     if _mem_available_kb() < 6 * 1024 * 1024:   # < 6 GiB available → too tight to add a headful browser
         return

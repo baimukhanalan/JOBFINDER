@@ -170,3 +170,90 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+# ---- open-response SPOKEN answers (Hallo video / speaking prompts) ---------------------------------
+# A Hallo video item is either a READ-ALOUD passage (speak the shown text) or an OPEN prompt ("Describe
+# your usual exercise routine...", "Talk about a time you...") that is transcribed + scored as an answer.
+# Speaking the prompt back for an open prompt scores as a non-answer, so an open prompt gets a short,
+# natural first-person answer drafted once by the local model and cached in the bank (replayed on a
+# recurrence, like the MCQ key).
+_OPEN_PROMPT_RE = re.compile(
+    r"\b(describe|talk about|tell (?:us|me|about|a story)|explain|share (?:a|an|your|how|what)|recount|"
+    r"recall|reflect on|discuss|walk (?:us|me) through|"
+    r"think (?:about|of) a time|give an example|imagine|what would you|how would you|"
+    r"why do you|what do you|how do you|what is your|what are your|do you prefer|would you rather)\b|\?",
+    re.I)
+
+
+def is_open_prompt(text: str) -> bool:
+    """True when a spoken/video prompt asks for the candidate's OWN answer (not a read-aloud passage)."""
+    t = re.sub(r"^\s*\*?note:.*?(?:\.\s+|$)", "", (text or "").strip(), count=1, flags=re.I)
+    return bool(_OPEN_PROMPT_RE.search(t[:400]))
+
+
+_SPOKEN_SYS = (
+    "You are a friendly, articulate job candidate for a remote customer-service role, answering a "
+    "recorded spoken interview prompt on camera. Answer the prompt directly in the first person, in "
+    "natural conversational English, 120 to 160 words, 7 to 10 sentences, with concrete details. "
+    "Stay positive and professional. No lists, no headings, no stage directions, no quotation marks — "
+    "only the words you would say.")
+
+
+async def spoken_answer(prompt_text: str, timeout: float = 45.0) -> str | None:
+    """Draft a short spoken answer for an open prompt with the local model; None on any failure."""
+    q = (prompt_text or "").strip()
+    if not q:
+        return None
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            r = await client.post(
+                f"{settings.llm_url}/chat/completions",
+                headers={"Authorization": f"Bearer {settings.llm_key}", "Content-Type": "application/json"},
+                json={"model": settings.llm_model,
+                      "messages": [{"role": "system", "content": _SPOKEN_SYS},
+                                   {"role": "user", "content": f"Prompt: {q[:1200]}\n\nYour spoken answer:"}],
+                      "temperature": 0.6, "max_tokens": 400, "stream": False})
+            r.raise_for_status()
+            txt = (r.json()["choices"][0]["message"]["content"] or "").strip()
+    except Exception:
+        return None
+    txt = re.sub(r"[\"“”*#]", "", txt).strip()
+    if len(txt.split()) < 15:
+        return None
+    return txt
+
+
+async def best_worst(scenario: str, responses: list[str], timeout: float = 40.0) -> tuple[int, int] | None:
+    """LOCAL-model fallback for a best/worst SJT (used when the strong solver is unavailable/unfunded).
+    Returns (best_idx, worst_idx) 0-based, or None."""
+    n = len(responses)
+    if n < 2:
+        return None
+    numbered = "\n".join(f"{i + 1}. {r}" for i, r in enumerate(responses))
+    prompt = ("Answer this customer-service / sales situational-judgement item the way a TOP-PERFORMING, "
+              "reliable representative would. The BEST response shows empathy, stays calm and professional, "
+              "takes ownership, follows policy and resolves the customer's real need. The WORST response is "
+              "rude or dismissive, blames the customer, ignores the issue, breaks policy or is dishonest.\n\n"
+              f"Scenario: {scenario or '(choose the best and worst response)'}\n\nResponses:\n{numbered}\n\n"
+              "Reply with TWO numbers only: the BEST response number, a comma, then the WORST. Example: 2,4")
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            r = await client.post(
+                f"{settings.llm_url}/chat/completions",
+                headers={"Authorization": f"Bearer {settings.llm_key}", "Content-Type": "application/json"},
+                json={"model": settings.llm_model, "messages": [{"role": "user", "content": prompt}],
+                      "temperature": 0.0, "max_tokens": 12, "stream": False})
+            r.raise_for_status()
+            out = r.json()["choices"][0]["message"]["content"] or ""
+    except Exception:
+        return None
+    nums = [int(x) - 1 for x in re.findall(r"\d+", out)]
+    if len(nums) < 2:
+        return None
+    b, w = nums[0], nums[1]
+    if not (0 <= b < n and 0 <= w < n) or b == w:
+        return None
+    return b, w

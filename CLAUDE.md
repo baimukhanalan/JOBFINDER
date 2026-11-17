@@ -418,6 +418,28 @@ US-residential slot in the moment one is available) WITHOUT degrading what works
 
 ## Gotchas
 
+**Mass-hiring funnel recovery (2026-11-17)**
+- **Hallo invites now come FROM `teleperformance.com`, not `hallo.ai`** (since ~2026-10-05: «Complete your TP hiring assessment»
+  / «few steps away» / «Final chance» / «great opportunity» reminders, PLAIN `app.hallo.ai/.../ai-assessment/<token>` link).
+  Sender-only matching silently dropped every invite → 0 Hallo passes Oct→Nov, interviews fell ~80→5/wk. `discover.MATCHERS
+  ['hallo']` matches hallo.ai OR teleperformance (non-icims) + plain/encoded links, and `discover()` walks each mailbox's mails
+  newest-first taking the first that CARRIES a link (no `DISTINCT ON` — the newest TP mail is often a linkless blast).
+  `mail_indexer._maybe_trigger_hallo` gates on the TP sender + invite subjects (needs `pm2 restart jobfinder-mail-indexer`).
+  Hallo adapter fixes same pass: cheap device-check poll (was stalling 15+ min at load ~14), a real typing-test handler, no
+  "Finish disabled" rewind on the last figure/sales item, local-model sales fallback, drafted 120–160-word answers for open
+  spoken prompts, Hallo audio capture for listening. Battery ≈16–18 min. Figure-reasoning items stay guesses until a vision
+  solver is funded (or `HARVEST_CLAUDE_SOLVER=1`). Tests: `test_hallo_adapter.py`.
+- **`upsert_jobs` drops out-of-range salary** (non-numeric or ≥10M) — a NUMERIC(10,2) overflow used to abort the WHOLE collect.
+- **Maximus `_maximus_params`** sends `conditionalLinkConfig` only when the widget config has it (else HTTP 500 → 0 rows).
+- **Alorica moved to the Bling API** (`POST alorica-api.bling-ai.com/alorica-service/api/req/external/filter`, `workType=Remote`);
+  `fetch_alorica`/`_alorica_row`, collect-only (`needs_laptop`).
+- **Kelly collect = 0 while the Bright Data account is suspended** (negative balance) — owner top-up, not a code bug.
+- **Workday CxS 429s after bursts** → `_fetch_workday._drain` retries ×4 with `min(60, 8·2^n)` backoff, and `collect()` NEVER
+  calls `deactivate_stale` on a 0-row fetch (a throttled run used to deactivate centene/everise/highmark wholesale).
+- **TP iCIMS: "Finish Later" is NOT the final submit** (`_FINAL_SUBMIT_RE` = `\bfinish\b(?!\s+later)`; it abandoned ~39% of
+  walks). `mass_hiring_apply_tp_cron` stuck-guard: a job with 6 consecutive unconfirmed runs is skipped 72h then retried once
+  (`TP_STUCK_GUARD=0` disables). `orc_job_ids` filters `apply_url ILIKE '%oraclecloud.com%'`.
+
 **Process / infra**
 - **Restart `jobfinder-alan-copilot` after changing apply code.** The single co-pilot (8102) is a PERSISTENT process holding
   old `strategies/base.py`, `choices.py`, `dropdowns.py`, `analyzer.py` in memory (the bulk drain's HEADLESS workers respawn

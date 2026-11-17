@@ -1189,10 +1189,16 @@ def _fetch_workday(source: str, company: str, host: str, tenant: str, site: str,
         offset = 0
         while offset < offset_cap:
             try:
-                r = httpx.post(url, json={"appliedFacets": facets or {}, "limit": 20,
-                                          "offset": offset, "searchText": st}, timeout=30,
-                               headers={**_UA, "Content-Type": "application/json",
-                                        "Accept": "application/json", "Referer": ref})
+                # Workday CxS 429s an HTML page after a burst; back off instead of reading 0 rows
+                # (a 0-row tenant gets ALL its jobs deactivated → its apply lane starves).
+                for _att in range(4):
+                    r = httpx.post(url, json={"appliedFacets": facets or {}, "limit": 20,
+                                              "offset": offset, "searchText": st}, timeout=30,
+                                   headers={**_UA, "Content-Type": "application/json",
+                                            "Accept": "application/json", "Referer": ref})
+                    if r.status_code != 429:
+                        break
+                    time.sleep(min(60, 8 * 2 ** _att))
                 js = r.json().get("jobPostings") or []
             except Exception as e:
                 print(f"[{source} st={st!r} off={offset}] {type(e).__name__}: {e}", file=sys.stderr)
@@ -3404,7 +3410,9 @@ def collect(sources: list[str] | None = None, us_only: bool = True) -> dict:
         seen = {(r["source"], r["source_id"]): r for r in rows}
         rows = list(seen.values())
         n = upsert_jobs(rows)
-        stale = deactivate_stale(name, run_start)
+        # A 0-row fetch is almost always a transient failure (429 / WAF / timeout), not a board
+        # that emptied overnight — deactivating on it wiped whole tenants and starved their lanes.
+        stale = deactivate_stale(name, run_start) if rows else 0
         out[name] = {"collected": n, "deactivated": stale}
     # Refresh the large-employer reference panel (E-Verify 10k+ signal) AFTER all job sources.
     # Fully guarded + stale-gated (weekly): a failure here can NEVER affect job collection, and

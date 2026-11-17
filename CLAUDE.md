@@ -429,6 +429,8 @@ US-residential slot in the moment one is available) WITHOUT degrading what works
   "Finish disabled" rewind on the last figure/sales item, local-model sales fallback, drafted 120–160-word answers for open
   spoken prompts, Hallo audio capture for listening. Battery ≈16–18 min. Figure-reasoning items stay guesses until a vision
   solver is funded (or `HARVEST_CLAUDE_SOLVER=1`). Tests: `test_hallo_adapter.py`.
+  Backlog drain cron `10,30,50 * * * *` `harvest_runner --platform hallo --limit 3` (`flock -n logs/harvest_hallo_cron.lock`,
+  `DISPLAY=:98`, `sg mail`; serialized with AMCAT + the event trigger by harvest_runner's own lock) → `logs/harvest_hallo.log`.
 - **`upsert_jobs` drops out-of-range salary** (non-numeric or ≥10M) — a NUMERIC(10,2) overflow used to abort the WHOLE collect.
 - **Maximus `_maximus_params`** sends `conditionalLinkConfig` only when the widget config has it (else HTTP 500 → 0 rows).
 - **Alorica moved to the Bling API** (`POST alorica-api.bling-ai.com/alorica-service/api/req/external/filter`, `workType=Remote`);

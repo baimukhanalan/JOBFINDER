@@ -142,3 +142,36 @@ def test_employer_screener_excludes_unrelated_questions():
     # TP's own 'employed by TP' is already answered by the strategy; the tenant-name path here is
     # additive and never contradicts it (TP is the base tenant, kept byte-identical).
     assert not f("", "Cotiviti")
+
+
+# ---- stuck-job guard (a job whose last N drives never confirmed is skipped for 72h) -----------
+def test_stuck_jobs_skips_all_failed_recent():
+    now = 1_000_000.0
+    hist = {
+        485: [(now - 3600 * i, False) for i in range(8, 0, -1)],          # 8 recent fails -> stuck
+        502: [(now - 3600 * i, i % 2 == 0) for i in range(8, 0, -1)],     # mixed -> keep
+        488: [(now - 3600 * i, False) for i in range(5, 0, -1)],          # too few runs -> keep
+        65696: [(now - 3600 * (100 + i), False) for i in range(8, 0, -1)],  # stale -> one retry
+        476: [(now - 3600 * 9, True)] + [(now - 3600 * i, False) for i in range(6, 0, -1)],
+    }
+    assert tp.stuck_jobs(hist, now) == {485, 476}
+
+
+def test_job_history_parsed_from_log(tmp_path):
+    p = tmp_path / "tp_apply.log"
+    p.write_text(
+        "2026-11-10 07:05:43,594 applied job 65696 persona=a@takhet.com -> confirmed=False\n"
+        "2026-11-10 07:06:20,255 applied job 81234 persona=b@takhet.com -> confirmed=True\n"
+        "2026-11-10 07:27:25,611 tp apply run done: 25 jobs, submitted=25, confirmed=19\n"
+        "2026-11-10 08:00:00,000 applied job 65696 persona=None -> ERROR timeout\n")
+    h = tp._job_history_in_log(str(p))
+    assert [ok for _, ok in h[65696]] == [False, False]
+    assert [ok for _, ok in h[81234]] == [True]
+
+
+# ---- icims_recon._FINAL_SUBMIT_RE: "Finish Later" is NOT the final submit -------------------
+def test_finish_later_is_not_final_submit():
+    from backend.tools.icims_recon import _FINAL_SUBMIT_RE as rx, _ADVANCE_TXT
+    assert not rx.search("Finish Later")
+    assert rx.search("Submit Application") and rx.search("Finish")
+    assert "Log In" in _ADVANCE_TXT

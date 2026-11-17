@@ -246,6 +246,49 @@ def _confirmed_jobids_in_log() -> set:
     return ids
 
 
+_LOG_LINE_RE = re.compile(
+    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\S*\s+applied job (\d+) .*-> (confirmed=(True|False)|ERROR)")
+
+
+def _job_history_in_log(path: str | None = None) -> dict:
+    """{jobid: [(epoch, confirmed_bool), ...]} in log order, parsed from tp_apply.log."""
+    hist: dict = {}
+    path = path or os.path.join(REPO, "logs", "tp_apply.log")
+    try:
+        with open(path) as f:
+            for line in f:
+                m = _LOG_LINE_RE.search(line)
+                if not m:
+                    continue
+                try:
+                    ts = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+                except Exception:
+                    continue
+                hist.setdefault(int(m.group(2)), []).append((ts, m.group(4) == "True"))
+    except Exception:
+        pass
+    return hist
+
+
+def stuck_jobs(history: dict, now: float, min_runs: int = 6, retry_after_h: float = 72.0) -> set:
+    """Jobs whose last `min_runs` drives ALL failed to confirm — a job-specific wall the walk can't
+    clear (an NPN/license field, an unanswerable language screener, a state-restricted profile).
+    Each such drive still creates an iCIMS account and leaves a half-done application behind
+    ('Your job application is incomplete!' 7 days later), so re-driving it every run only burns
+    personas + captcha credit. A stuck job gets ONE retry once its last attempt is older than
+    `retry_after_h` (so a fixed fill or a changed posting recovers on its own)."""
+    out = set()
+    for jid, runs in (history or {}).items():
+        if len(runs) < min_runs:
+            continue
+        tail = runs[-min_runs:]
+        if any(ok for _, ok in tail):
+            continue
+        if now - tail[-1][0] < retry_after_h * 3600:
+            out.add(jid)
+    return out
+
+
 def _do_one(jobid: int, keep: int) -> dict:
     res = apply_one(jobid, keep)
     if res.get("error"):
@@ -290,6 +333,12 @@ def main() -> None:
         if args.skip_confirmed:
             done = _confirmed_jobids_in_log()
             ids = [i for i in ids if i not in done]
+        if os.environ.get("TP_STUCK_GUARD", "1") != "0":
+            stuck = stuck_jobs(_job_history_in_log(), time.time())
+            if stuck & set(ids):
+                logger.info("skipping %d stuck TP job(s) (last 6 drives never confirmed): %s",
+                            len(stuck & set(ids)), sorted(stuck & set(ids)))
+            ids = [i for i in ids if i not in stuck]
         if args.limit and args.limit > 0:
             ids = ids[:args.limit]
     if not ids:

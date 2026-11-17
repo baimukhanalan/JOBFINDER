@@ -337,9 +337,15 @@ async def _wait_human(page, label: str, recon_dir: str, recon: list, idx: list, 
 # ---- autonomous fill + wizard walk (the etalon collector drives itself) --------------------------
 import re as _re
 
-_FINAL_SUBMIT_RE = _re.compile(r"submit (your )?application|complete (your )?application|finish", _re.I)
+# NB "finish" must NOT match iCIMS's "Finish Later" (a save-and-exit button present on EVERY step):
+# it made has_final true on each step, so a Submit button mid-spinner (no text while the step posts)
+# returned "final" and the walk broke out, leaving a half-done application.
+_FINAL_SUBMIT_RE = _re.compile(
+    r"submit (your )?application|complete (your )?application|\bfinish\b(?!\s+later)", _re.I)
+# "Log In" last: mid-walk iCIMS can bounce the session to login.icims.com (identifier -> password);
+# the bot fills the password but had no button to press, idling out --keep on that page.
 _ADVANCE_TXT = ("Submit Profile", "Save and Continue", "Save & Continue", "Continue",
-                "Next", "Review", "Proceed", "Submit")
+                "Next", "Review", "Proceed", "Submit", "Log In")
 
 
 async def _force_text(root, label_re: str, value: str) -> bool:

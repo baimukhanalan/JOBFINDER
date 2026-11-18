@@ -23,6 +23,7 @@ import random
 import re
 
 from backend.services.tailor.tailor import _llm_complete
+from backend.tools import persona_target as _persona_target
 from backend.tools.catalog_drafts import LATAM_COUNTRIES, derive_email
 
 # --- resolve the job's country --------------------------------------------------
@@ -553,7 +554,9 @@ def _pick_name(country: str, gender: str = "either") -> str:
 def _llm_persona(job: dict, country: str, name: str = "") -> dict | None:
     title = job.get("title", "")
     company = job.get("company", "")
-    desc = re.sub(r"\s+", " ", (job.get("description") or "")).strip()[:1200]
+    target = job.get("_persona_target") or {}
+    # the JD-targeted path sees the EFFECTIVE JD (real fetched JD / proxy for mass-hiring rows)
+    desc = re.sub(r"\s+", " ", (target.get("jd") or job.get("description") or "")).strip()[:2500]
     # Pin the name we already chose (see `_pick_name`) so the résumé is authored around it and
     # the model can't drift back to its handful of favourite names.
     name_line = (f"The applicant's name is EXACTLY '{name}'. Use it verbatim as full_name; do "
@@ -569,7 +572,7 @@ def _llm_persona(job: dict, country: str, name: str = "") -> dict | None:
         '"city":"<a city in ' + country + '>",'
         '"street_address":"<a plausible street address, number + street>",'
         '"phone":"<a ' + country + '-format phone number>",'
-        '"years_experience":<int 4-12>,'
+        '"years_experience":<int ' + ("1-4" if target.get("entry_level") else "4-12") + '>,'
         '"headline":"<one-line professional headline>",'
         '"summary":"<2-sentence first-person professional summary>",'
         '"experience":[{"company":"<company>","title":"<title>","dates":"<e.g. 2021-Present>",'
@@ -577,8 +580,9 @@ def _llm_persona(job: dict, country: str, name: str = "") -> dict | None:
         '"education":[{"degree":"<e.g. BSc Computer Science>","school":"<university in ' + country + '>",'
         '"field":"<field>","year":"<YYYY>"}],'
         '"skills":["<skill>", "..."]}\n'
-        f"Give 3 experience entries (most recent first) and 12-16 skills.\n\n"
-        f"ROLE: {title} at {company}\nDESCRIPTION: {desc}")
+        f"Give 3 experience entries (most recent first) and 14-18 skills.\n"
+        + _persona_target.prompt_block(target) +
+        f"\nROLE: {title} at {company}\nDESCRIPTION: {desc}")
     for _ in range(2):
         try:
             obj = _extract_obj(_llm_complete(prompt) or "")
@@ -587,6 +591,57 @@ def _llm_persona(job: dict, country: str, name: str = "") -> dict | None:
         if obj and obj.get("full_name") and obj.get("experience"):
             return obj
     return None
+
+
+def _fallback_entry_persona(job: dict, country: str, gender: str, target: dict) -> dict:
+    """Deterministic ENTRY-LEVEL front-line persona for a mass-hiring/CSR posting when the LLM is
+    down: front-line titles, 2-4 years, HS diploma (or the degree the JD asks for), the JD's own
+    skill vocabulary as skills. Invented applicant — the tailor stays no-fab relative to it."""
+    import datetime as _dt
+    first_bank = _first_bank(country, gender)
+    last_bank = _NAMES.get(country, _GENERIC_NAMES)["last"]
+    cities = _CITIES.get(country, [country])
+    title = re.sub(r"(?i)\s*[-–(|].*$", "", job.get("title") or "").strip() or "Customer Service Representative"
+    now = _dt.date.today().year
+    y1, y2 = now - random.randint(1, 2), None
+    y2 = y1 - random.randint(1, 2)
+    focus = [t for t in (target.get("focus") or []) if " " in t or t in _persona_target.kw.LEXICON][:10]
+    base_sk = ["customer service", "active listening", "de-escalation", "problem solving",
+               "data entry", "CRM software", "Microsoft Office", "multitasking",
+               "time management", "written communication", "empathy", "attention to detail"]
+    if target.get("typing"):
+        base_sk.append("Typing 45 WPM")
+    skills = list(dict.fromkeys(focus + base_sk))[:18]
+    edu = target.get("education") or ""
+    degree = ("Associate of Applied Science, Business" if edu.startswith("Associate")
+              else "BA Communication" if edu.startswith("Bachelor") else "High School Diploma")
+    fs = ", ".join(focus[:3]) if focus else "customer inquiries"
+    return {
+        "full_name": f"{random.choice(first_bank)} {random.choice(last_bank)}",
+        "city": random.choice(cities),
+        "street_address": f"{random.randint(10, 990)} Main Street",
+        "years_experience": now - y2,
+        "headline": job.get("title") or title,
+        "summary": (f"Customer-focused front-line representative with {now - y2} years of phone, "
+                    f"chat and email support experience. Known for calm de-escalation, accurate "
+                    f"documentation and first-contact resolution."),
+        "experience": [
+            {"company": "BrightPath Contact Solutions", "title": "Customer Service Representative",
+             "dates": f"{y1}-Present",
+             "bullets": [f"Handle 50+ inbound calls per day covering {fs}.",
+                         "Maintain 94% CSAT and accurate account notes in the CRM.",
+                         "Resolve billing and account questions on first contact, escalating per policy."]},
+            {"company": "Northside Retail Group", "title": "Customer Service Associate",
+             "dates": f"{y2}-{y1}",
+             "bullets": ["Assisted 100+ customers per shift with orders, returns and account questions.",
+                         "Processed payments and updated records with 99% accuracy."]},
+        ],
+        "education": [{"degree": degree, "school": f"{random.choice(cities).split(',')[0]} "
+                       + ("Community College" if degree.startswith("Associate") else
+                          "State University" if degree.startswith("BA") else "High School"),
+                       "field": "", "year": str(y2 - random.randint(0, 2))}],
+        "skills": skills,
+    }
 
 
 def _fallback_persona(job: dict, country: str, gender: str = "either") -> dict:
@@ -732,6 +787,10 @@ def _build_candidate(raw: dict, country: str, job: dict,
     return {"profile": profile, "facts": facts}
 
 
+def _TARGETING_ON() -> bool:
+    return (os.getenv("PERSONA_TARGETING", "1") or "1").strip().lower() not in ("0", "false", "no", "off")
+
+
 def synth_persona(job: dict, gender: str | None = None, name: str | None = None,
                   email: str | None = None, pid: str | None = None,
                   english_level: str | None = None) -> dict:
@@ -751,13 +810,28 @@ def synth_persona(job: dict, gender: str | None = None, name: str | None = None,
     # to repeat), and the LLM is told to use it exactly.
     custom = bool(name and str(name).strip())
     name = str(name).strip() if custom else _pick_name(country, gender)
-    raw = _llm_persona(job, country, name)
-    if not (raw and str(raw.get("full_name") or "").strip()):
-        raw = _fallback_persona(job, country, gender)
+    # JD TARGET (persona_target): the effective JD (own description / fetched real JD / proxy) +
+    # the exact terms the ATS scorer keys on, so the persona is generated FOR this posting.
+    target = {}
+    if _TARGETING_ON():
+        try:
+            target = _persona_target.build_target(job)
+        except Exception:
+            target = {}
+    raw = _llm_persona({**job, "_persona_target": target} if target else job, country, name)
+    from_llm = bool(raw and str(raw.get("full_name") or "").strip())
+    if not from_llm:
+        raw = (_fallback_entry_persona(job, country, gender, target)
+               if target.get("entry_level") else _fallback_persona(job, country, gender))
     raw["full_name"] = name                     # force the name in BOTH paths
     if not custom:
         _remember_name(name)
     cand = _build_candidate(raw, country, job, email=email, pid=pid, english_level=english_level)
+    if target:
+        # consistency (entry-level shape, years from dates, no license claims, objective line) +
+        # a score-driven self-check: <= ONE extra LLM call to weave missing JD terms in.
+        _persona_target.refine(cand, job, target, use_llm=from_llm)
+        cand["jd_target"] = {"jd": target.get("jd", ""), "source": target.get("source")}
     cand["gender"] = gender                      # top-level cache key for ensure_and_wire
     cand["profile"]["sex"] = gender              # persona's assigned sex -> coherent gender/pronoun
     return cand

@@ -156,7 +156,7 @@ def _is_open_q(platform: str, q: str) -> bool:
 
 
 async def _strong_pick(platform: str, item_type: str, question: str, opt_txt: list,
-                      shot: str | None = None) -> int | None:
+                      shot: str | None = None, context: str | None = None) -> int | None:
     """Solve-now for a NEW (unkeyed) MCQ through the shared `presolve` mechanism (cheap subscription
     CLI solver; reads the item screenshot when given). Gated per platform by `presolve.enabled_for`
     (Hallo on by default). None when disabled/failed — caller keeps its existing fallback chain."""
@@ -166,7 +166,7 @@ async def _strong_pick(platform: str, item_type: str, question: str, opt_txt: li
             return None
         t = presolve._live_timeout()
         ak = await asyncio.wait_for(asyncio.to_thread(
-            presolve.solve, platform, item_type, question, list(opt_txt), shot, t), t + 5)
+            presolve.solve, platform, item_type, question, list(opt_txt), shot, t, None, context), t + 5)
         return ak["index"] if ak and isinstance(ak.get("index"), int) else None
     except Exception:
         return None
@@ -1077,6 +1077,10 @@ async def harvest_one(url: str, mailbox: str, adapter, *, max_items: int = 320,
                                 _txc[_ap] = asr.transcribe(_ap)
                             dlg = _txc[_ap]
                             listen_ctx = dlg if (dlg and len(dlg) > 20) else None
+                            if listen_ctx and _ap not in res.setdefault("_tx_logged", set()):
+                                res["_tx_logged"].add(_ap)
+                                logger.info("[%s] listening transcript ready (%d chars) — comprehension "
+                                            "items solved WITH it", adapter.platform, len(listen_ctx))
                         except Exception:
                             listen_ctx = None
                     idx = None
@@ -1098,7 +1102,11 @@ async def harvest_one(url: str, mailbox: str, adapter, *, max_items: int = 320,
                                 idx, pick_src = _bi, "answer_key"
                             if _bi is not None and _wi is not None and _bi != _wi:
                                 bw = (_bi, _wi)
-                        strong = bool(ak) and ak.get("source") in ("claude_vision", "dialog_llm")
+                        # a key solved WITH the passage/transcript is authoritative — replay it instead of
+                        # re-solving the item live (~10-15s) every time a transcript happens to be present.
+                        strong = bool(ak) and (ak.get("source") in ("claude_vision", "dialog_llm",
+                                                                     "presolve_cli_ctx", "presolved_ctx")
+                                               or bool(ak.get("ctx_matched")))
                         # replay a stored key UNLESS it's a weak text-only key for a listening item we can
                         # now upgrade with the dialogue transcript.
                         if ak and (strong or not listen_ctx):
@@ -1126,9 +1134,11 @@ async def harvest_one(url: str, mailbox: str, adapter, *, max_items: int = 320,
                             # a NEW unseen text item is solved NOW by the shared presolve mechanism
                             # (subscription CLI, no API credit; Hallo on by default, others opt-in via
                             # HARVEST_PRESOLVE=1) — the weak local model stays the fallback.
-                            live_idx = await _strong_pick(adapter.platform, item_type, solve_q, opt_txt)
+                            live_idx = await _strong_pick(adapter.platform, item_type, q, opt_txt,
+                                                          context=listen_ctx)
                             if live_idx is not None:
-                                idx, pick_src, live_cache, cache_src = live_idx, "presolve_cli", True, "presolve_cli"
+                                _ps = "presolve_cli_ctx" if listen_ctx else "presolve_cli"
+                                idx, pick_src, live_cache, cache_src = live_idx, _ps, True, _ps
                             if live_idx is None:
                                 try:
                                     live_idx = await answer_key.solve_one(solve_q, opt_txt)

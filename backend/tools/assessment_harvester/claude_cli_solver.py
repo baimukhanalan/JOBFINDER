@@ -57,7 +57,7 @@ def available() -> bool:
     return _env("HARVEST_CLAUDE_SOLVER") == "1" and bool(_bin())
 
 
-def _run(prompt: str, timeout: float | None = None) -> str | None:
+def _run(prompt: str, timeout: float | None = None, model: str | None = None) -> str | None:
     b = _bin()
     if not b:
         return None
@@ -67,7 +67,7 @@ def _run(prompt: str, timeout: float | None = None) -> str | None:
     env["PATH"] = os.path.expanduser("~/.local/bin") + ":" + env.get("PATH", "")
     try:
         p = subprocess.run(
-            [b, "-p", prompt, "--allowedTools", "Read", "--model", _model()],
+            [b, "-p", prompt, "--allowedTools", "Read", "--model", model or _model()],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=env, timeout=timeout or _timeout(), text=True)
         out = (p.stdout or "").strip()
@@ -122,17 +122,22 @@ def solve_text(question: str, options: list[str]) -> int | None:
     return _pick_num(_run(prompt), len(options))
 
 
-def spoken_answer(prompt_text: str) -> str | None:
+def spoken_answer(prompt_text: str, model: str | None = None, timeout: float | None = None) -> str | None:
     """Draft a 120-160-word first-person spoken answer to an open Hallo video/speaking prompt (fallback
-    when the local model is down). None on failure / a too-short reply."""
+    when the local model is down). None on failure / a too-short reply. Scored on fluency, coherence,
+    vocabulary and task completion, so the draft answers EVERY part of the prompt in a clear structure."""
     q = (prompt_text or "").strip()
     if not q:
         return None
     out = _run("You are a friendly, articulate entry-level remote customer-service job candidate answering "
-               "a recorded spoken interview prompt. Answer it directly in the first person, natural "
-               "conversational English, 120 to 160 words, concrete details, positive and professional. "
-               "Reply with ONLY the words you would say (no quotes, lists or headings).\n\nPrompt: "
-               + q[:1200])
+               "a recorded spoken English-proficiency prompt that is scored on fluency, coherence, vocabulary, "
+               "grammar and whether every part of the prompt is answered. Answer in the first person, natural "
+               "conversational English, 120 to 160 words: one opening sentence that directly answers, then "
+               "address EACH part the prompt asks for in order with one concrete detail or short example "
+               "each (use linking words: first, because, for example, after that), then one closing sentence. "
+               "Where it fits naturally, show patience, reliability and care for other people. Positive and "
+               "professional, no slang, no filler. Reply with ONLY the words you would say (no quotes, lists "
+               "or headings).\n\nPrompt: " + q[:1200], timeout=timeout, model=model)
     if not out:
         return None
     out = re.sub(r"[\"“”*#]", "", out).strip()

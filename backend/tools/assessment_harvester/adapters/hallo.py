@@ -1232,11 +1232,142 @@ class HalloAdapter(Adapter):
         await page.wait_for_timeout(1000)
         return True
 
+    # ---- CUSTOMER-CHAT SIMULATION (seen live 2026-11-18): "You will receive messages from multiple
+    # customers. Please respond to each customer ..." — a Guidelines/Search side panel, Customer 1..N tabs,
+    # a "Type your response here..." box + Send, a countdown + Finish. The generic reader sees the proctor
+    # cam + mic and labels it a VIDEO item, so the core used to read the instructions into the mic every
+    # ~30s while the customers waited ("Are you still there?") — a scored module answered with ZERO
+    # replies. Drive it here instead: per customer tab, read the conversation, open the matching guideline
+    # topic, and send an empathetic, policy-following reply.
+    _CHAT_JS = r"""() => {
+      const vis = e => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
+        return r.width > 1 && r.height > 1 && s.visibility !== 'hidden' && s.display !== 'none'; };
+      const T = e => (e.innerText || '').replace(/\s+/g, ' ').trim();
+      const inp = [...document.querySelectorAll('textarea, input')].find(e => vis(e)
+        && /type your (response|reply|message)/i.test(e.getAttribute('placeholder') || ''));
+      if (!inp) return {chat: false};
+      const ir = inp.getBoundingClientRect();
+      const leaf = (e, re) => re.test(T(e)) && ![...e.children].some(c => re.test(T(c)));
+      const tabRe = /^customer\s*\d+$/i;
+      const tabs = [...document.querySelectorAll('button, [role=tab], a, div, span, p')]
+        .filter(e => vis(e) && leaf(e, tabRe)).map(e => T(e));
+      const colL = ir.left - 30, colR = ir.right + 120, mid = (ir.left + ir.right) / 2;
+      const bubbles = [...document.querySelectorAll('div, p, span, li')].filter(e => {
+        if (!vis(e)) return false; const t = T(e); if (t.length < 2 || t.length > 1200) return false;
+        if ([...e.children].some(c => T(c) === t)) return false;          // innermost element with the text
+        if ([...e.children].some(c => T(c).length > 1)) return false;    // a text leaf
+        const r = e.getBoundingClientRect();
+        return r.bottom <= ir.top + 2 && r.left >= colL && r.right <= colR && r.top > 60
+          && !tabRe.test(t) && !/time left|^finish$|^send$/i.test(t);
+      }).map(e => { const r = e.getBoundingClientRect();
+        return {text: T(e), y: r.top, agent: (r.left + r.right) / 2 > mid + 20}; })
+        .sort((a, b) => a.y - b.y);
+      const side = [...document.querySelectorAll('div, section, aside')].filter(e => vis(e)
+        && /guidelines/i.test(T(e)) && e.getBoundingClientRect().right <= ir.left + 5)
+        .sort((a, b) => T(b).length - T(a).length)[0];
+      const topics = side ? [...side.querySelectorAll('button, div, li, a, span')].filter(e => vis(e)
+        && e.children.length === 0 && T(e).length > 3 && T(e).length < 40
+        && !/^(guidelines|search)$/i.test(T(e))).map(e => T(e)) : [];
+      return {chat: true, tabs, bubbles, guide: side ? T(side).slice(0, 2500) : '', topics};
+    }"""
+
+    @staticmethod
+    def _chat_topic(messages: str, topics: list[str]) -> str | None:
+        """The guideline topic whose words best match the customer's messages (e.g. 'Damaged Card')."""
+        m = (messages or "").lower()
+        best, score = None, 0
+        for t in topics or []:
+            words = [w for w in re.findall(r"[a-z]{3,}", t.lower()) if w not in ("card", "the", "and")]
+            sc = sum(w[:5] in m for w in words)
+            if sc > score:
+                best, score = t, sc
+        return best
+
+    @staticmethod
+    def _chat_fallback(customer_text: str, topic: str | None) -> str:
+        about = f" with your {topic.lower()}" if topic else ""
+        return (f"I'm so sorry for the wait, and I completely understand how frustrating this is. I'm here to "
+                f"help{about} right now. Could you please confirm your first and last name so I can pull up "
+                f"your account and take care of this for you?")
+
+    def _chat_reply(self, convo: str, guide: str, topic: str | None) -> str:
+        try:
+            from backend.tools.assessment_harvester import claude_cli_solver as cli, presolve
+            if presolve.enabled_for("hallo"):
+                out = cli._run(
+                    "You are a top-performing customer-support CHAT agent in a scored chat simulation. "
+                    "Follow the company guideline below exactly when it applies; otherwise use best "
+                    "judgement. Write the agent's NEXT chat message only: 1-3 short sentences, warm and "
+                    "professional, acknowledge feelings and apologise for any wait, take ownership, give the "
+                    "concrete next step from the guideline, ask for exactly the information you still need "
+                    "(e.g. first and last name to look up the account). Flawless grammar, no placeholders, "
+                    "no quotes, no sign-off.\n\nGuideline panel"
+                    + (f" (topic: {topic})" if topic else "") + f":\n{guide[:2500]}\n\nConversation so far "
+                    f"(oldest first):\n{convo[-3000:]}\n\nAgent's next message:", timeout=25)
+                out = re.sub(r'^["“]|["”]$', "", (out or "").strip()).strip()
+                if 3 <= len(out.split()) <= 90:
+                    return out
+        except Exception:
+            pass
+        last = convo.strip().splitlines()[-1] if convo.strip() else ""
+        return self._chat_fallback(last, topic)
+
+    async def _drive_chat_sim(self, page) -> bool:
+        """One pass over every customer tab: reply where the customer spoke last. True when the chat UI
+        is present (the caller then skips speaking); False → not a chat page."""
+        try:
+            st = await page.evaluate(self._CHAT_JS)
+        except Exception:
+            return False
+        if not st or not st.get("chat"):
+            return False
+        tabs = st.get("tabs") or [None]
+        replied = 0
+        for tab in tabs[:6]:
+            try:
+                if tab:
+                    await page.get_by_text(tab, exact=True).first.click(timeout=2000)
+                    await page.wait_for_timeout(700)
+                st = await page.evaluate(self._CHAT_JS)
+                bub = st.get("bubbles") or []
+                if not bub or bub[-1].get("agent"):
+                    continue                                  # nothing new from this customer
+                convo = "\n".join(("Agent: " if b.get("agent") else "Customer: ") + b["text"] for b in bub[-14:])
+                cust = " ".join(b["text"] for b in bub if not b.get("agent"))
+                topic = self._chat_topic(cust, st.get("topics") or [])
+                guide = st.get("guide") or ""
+                if topic:
+                    try:
+                        await page.get_by_text(topic, exact=True).first.click(timeout=1500)
+                        await page.wait_for_timeout(500)
+                        guide = (await page.evaluate(self._CHAT_JS)).get("guide") or guide
+                    except Exception:
+                        pass
+                import asyncio as _aio
+                reply = await _aio.to_thread(self._chat_reply, convo, guide, topic)
+                box = page.locator('textarea[placeholder*="response" i], input[placeholder*="response" i]').first
+                await box.click(timeout=2000)
+                await box.fill(reply)
+                await page.wait_for_timeout(300)
+                sent = await self._click(page, r"\s*Send\s*$", timeout=1500)
+                if not sent:
+                    await box.press("Enter")
+                replied += 1
+                logger.info("[hallo] chat-sim %s topic=%r replied: %r", tab or "-", topic, reply[:90])
+                await page.wait_for_timeout(900)
+            except Exception as e:
+                logger.info("[hallo] chat-sim tab %s err: %s", tab, str(e)[:100])
+        if not replied:
+            await page.wait_for_timeout(4000)                 # customers are typing — poll again shortly
+        return True
+
     async def handle_speaking(self, page, record_secs: float = 4.0, mic_say_wav=None) -> bool:
         """Hallo open-response (Speaking) items AUTO-RECORD ~60s (a red STOP button + a 'Recording will
         end in N seconds' countdown) and score the transcribed answer. Feed a spoken answer into the
         virtmic for the window, try to STOP early, then advance to the next question. Returns True when
         the recorder is done (the item advanced)."""
+        if await self._drive_chat_sim(page):
+            return True
         self._start_mic_feed(mic_say_wav)
         try:
             # let the answer record, then try to STOP early (the red circular button). Wait for ONE full

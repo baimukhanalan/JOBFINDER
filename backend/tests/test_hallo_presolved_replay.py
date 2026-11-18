@@ -59,14 +59,14 @@ def test_presolve_gate(monkeypatch):
 
 
 def test_presolve_solve_parses_mcq_and_email(monkeypatch):
-    monkeypatch.setattr(presolve.cli, "_run", lambda prompt, timeout=None: "2")
+    monkeypatch.setattr(presolve.cli, "_run", lambda prompt, timeout=None, **k: "2")
     ak = presolve.solve("amcat", "verbal", "Pick b", ["a", "b", "c"])
     assert ak["index"] == 1 and ak["text"] == "b" and ak["source"] == "presolve_cli"
     body = "Hi Sam,\n\n" + "Blue really is a wonderful color for you. " * 8 + "\n\nBest,\nJordan"
-    monkeypatch.setattr(presolve.cli, "_run", lambda prompt, timeout=None: "Subject: Wear blue\n\n" + body)
+    monkeypatch.setattr(presolve.cli, "_run", lambda prompt, timeout=None, **k: "Subject: Wear blue\n\n" + body)
     em = presolve.solve("hallo", "writing", "Writing question: Write an email to your friend about blue.")
     assert em["kind"] == "email" and em["subject"] == "Wear blue" and em["body"].startswith("Hi Sam")
-    monkeypatch.setattr(presolve.cli, "_run", lambda prompt, timeout=None: None)
+    monkeypatch.setattr(presolve.cli, "_run", lambda prompt, timeout=None, **k: None)
     assert presolve.solve("hallo", "unknown", "q", ["a", "b"]) is None          # failure -> fallback
 
 

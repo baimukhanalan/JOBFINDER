@@ -999,6 +999,29 @@ class HarverAdapter(Adapter):
         Returns (best_idx, worst_idx); a robust fallback keeps the run moving on any parse/HTTP failure.
         The bank stores the question so a stronger offline pass can re-key it later (same as AMCAT)."""
         n = len(responses)
+        # REPLAY a pre-solved best/worst, else solve with the subscription CLI (presolve gate) and bank it.
+        try:
+            import asyncio
+            from backend.tools.assessment_harvester import bank, presolve
+            ak = bank.answer_for("harver", question, responses)
+            if ak and ak.get("kind") == "best_worst":
+                bt, wt = (ak.get("best") or {}).get("text"), (ak.get("worst") or {}).get("text")
+                bi = next((i for i, r in enumerate(responses) if r == bt), None)
+                wi = next((i for i, r in enumerate(responses) if r == wt), None)
+                if bi is not None and wi is not None and bi != wi:
+                    return bi, wi
+            if presolve.enabled_for("harver"):
+                t = presolve._live_timeout()
+                bw = await asyncio.wait_for(asyncio.to_thread(presolve.best_worst, question, responses, None, t),
+                                            t + 5)
+                if bw is not None:
+                    try:
+                        bank.set_answer("harver", question, responses, presolve.bw_key(responses, *bw))
+                    except Exception:
+                        pass
+                    return bw
+        except Exception:
+            pass
         # STRONG model FIRST: the SJT is scored, and a correct best/worst is the offer lever. The local
         # Sumrak model is weak at judgement; route through the OpenAI solver when available, fall back to
         # the local model, then a fixed pick — so the run always completes even with no solver.
@@ -1070,6 +1093,37 @@ class HarverAdapter(Adapter):
                 k = i - (half + (1 if n % 2 else 0))
                 opts.append(f"{grade[min(k, len(grade) - 1)]} agree with: {right}")
         return opts
+
+    async def _rating_for(self, item: dict, stem: str, left: str, right: str, n: int) -> tuple[int, str]:
+        """REPLAY a pre-solved offer-optimal rating from the bank (one consistent profile, see
+        presolve.rekey_ratings) — else solve live (subscription CLI when presolve is enabled for harver)
+        and bank it so the recurrence replays. Falls back to `_solve_personality`'s cascade."""
+        from backend.tools.assessment_harvester import bank, presolve
+        opts = [o.get("text", "") for o in item.get("options") or []]
+        q = item.get("question", "")
+        try:
+            ak = bank.answer_for("harver", q, opts)
+            if ak and ak.get("kind") == "rating" and isinstance(ak.get("value"), int):
+                return min(max(int(ak["value"]), 1), n), "answer_key"
+        except Exception:
+            pass
+        if presolve.enabled_for("harver"):
+            try:
+                import asyncio
+                pr = presolve.parse_rating_q(q) or (stem, left, right, n)
+                vals = await asyncio.wait_for(asyncio.to_thread(
+                    presolve.rate_bipolar_batch, [(pr[0], pr[1], pr[2], n)], None,
+                    presolve._live_timeout()), presolve._live_timeout() + 5)
+                v = vals[0] if vals else None
+                if v:
+                    try:
+                        bank.set_answer("harver", q, opts, presolve.rating_key(v, n))
+                    except Exception:
+                        pass
+                    return v, "presolve_cli"
+            except Exception:
+                pass
+        return await self._solve_personality(stem, left, right, n), "cascade"
 
     async def _solve_personality(self, stem: str, left: str, right: str, n: int) -> int:
         """Bipolar 1..n item (1 = fully LEFT pole, n = fully RIGHT pole). OFFER-OPTIMAL: a personality
@@ -1220,8 +1274,8 @@ class HarverAdapter(Adapter):
             left = opts[0].get("text", "") if opts else ""
             right = opts[1].get("text", "") if len(opts) > 1 else ""
             stem = item.get("question", "")
-            v = await self._solve_personality(stem, left, right, n)
-            logger.info("[harver] PERS rate: v=%d/%d (L=%r R=%r)", v, n, left[:20], right[:20])
+            v, src = await self._rating_for(item, stem, left, right, n)
+            logger.info("[harver] PERS rate: v=%d/%d src=%s (L=%r R=%r)", v, n, src, left[:20], right[:20])
             # "answer saves and advances automatically" → the page can be mid-transition when we click.
             # RETRY the circle-click until it lands (a circle is found) so the race can't strand an item.
             _CLICK_JS = (

@@ -433,7 +433,8 @@ def _maybe_notify_mail_event(row, seen):
             return
     except Exception:
         pass
-    mid = str(row.get("id") or "")
+    # build_index_row has no "id" key — dedup on the stable path hash (was always "" → never deduped)
+    mid = str(row.get("id") or row.get("path_hash") or row.get("path") or "")
     try:
         if mid and os.path.exists(_NOTIFIED_PATH):
             with open(_NOTIFIED_PATH) as f:

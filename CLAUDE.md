@@ -426,6 +426,19 @@ US-residential slot in the moment one is available) WITHOUT degrading what works
 ## Gotchas
 
 **Mass-hiring funnel recovery (2026-11-17)**
+- **Experis «Application Next Steps» = a one-click EMAIL survey that moves the application forward (2026-11-18,
+  `tools/experis_survey.py`, cron `40 */4`).** After a Manpower/Experis guest apply, `jobs@experis.com` asks «What work
+  arrangement are you seeking?» (~440 unanswered). Each option is a link → `experis.com/?survey=<b64>` → a Herefish
+  (Bullhorn) iframe with the answer PRE-selected; Next → Submit POSTs `api-us4.herefish.com/candidateSurveys/completeSurvey`
+  (`ResultCode:0` = ok). Always «None of the above» (W2 — no sponsorship/C2C/1099). Headful real Chrome on `:98`; the iframe
+  carries hidden honeypot inputs for automated fillers — type NOTHING into the page. State `data/experis_survey_state.json`.
+  **Manpower recruiters (jill.leake / janelle.watts) ask for a PHONE call** («tried the number provided, give a good number») —
+  there is no email/link-only path there; that needs a working number.
+- **Cockpit TG plan — mass hiring is ALL genders, grouped per EVENT (2026-11-18, `interviews/cockpit_plan.py`).** Settings
+  `masshiring_gender` (all|male|female, toggled by the 👥/👨/👩 buttons, `cp:g:*`) + `propose_pool` (default False — regular
+  applying is paused, so no pool-assign proposal). Each event = org (from the sender DOMAIN, the from_name is the recruiter) +
+  subject + hours parsed from the body and converted to Almaty (`parse_event_hours`) + a URL «Войти» button + compact ❌ per
+  candidate. Cancelled events («…Has Been Cancelled») and invites >21 d are dropped. Needs `pm2 restart jobfinder-alan-ivremind`.
 - **Hallo invites now come FROM `teleperformance.com`, not `hallo.ai`** (since ~2026-10-05: «Complete your TP hiring assessment»
   / «few steps away» / «Final chance» / «great opportunity» reminders, PLAIN `app.hallo.ai/.../ai-assessment/<token>` link).
   Sender-only matching silently dropped every invite → 0 Hallo passes Oct→Nov, interviews fell ~80→5/wk. `discover.MATCHERS

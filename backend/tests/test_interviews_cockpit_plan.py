@@ -112,3 +112,29 @@ def test_handle_plan_callback_masshiring_cancel_returns_template(monkeypatch):
     assert out["cancel"]["template"].startswith("Hi,")
     # the template is DM'd to the owner to copy/send
     assert any(t.startswith("Hi,") for t in sent)
+
+
+def test_parse_event_hours_converts_to_almaty():
+    h = cp.parse_event_hours("Event Hours:\n  - Saturday: 10:00 am – 2:00 pm EST\n  - Sunday: 10:00 am- 2pm EST")
+    assert h == ["Сб 10:00–14:00 EST (= 20:00–00:00 Алматы)", "Вс 10:00–14:00 EST (= 20:00–00:00 Алматы)"]
+    assert cp.parse_event_hours("no schedule here") == []
+
+
+def test_org_and_cancelled_event():
+    assert cp.org_of("teleperformance+email+x@talent.icims.com", "LeslieAnn Washington") == "Teleperformance"
+    assert cp.org_of("lavinia.labid@ttec.com") == "TTEC"
+    assert cp.is_cancelled_event("TTEC Tempe Hiring Event Has Been Cancelled")
+    assert not cp.is_cancelled_event("Saturday and Sunday hiring event!")
+
+
+def test_render_groups_events_with_gender_toggle_and_join_button():
+    mh = [{"who": "Maya Simmons", "gender": "female", "org": "Teleperformance", "subject": "Weekend event",
+           "hours": ["Сб 10:00–14:00 EST"], "link": "https://x.zoom.us/j/1", "hash": "h1"},
+          {"who": "Miles Lockwood", "gender": "male", "org": "Teleperformance", "subject": "Weekend event",
+           "hours": ["Сб 10:00–14:00 EST"], "link": "https://x.zoom.us/j/1", "hash": "h2"}]
+    text, btns = cp.render_plan([], mh, 20, gender="all")
+    assert text.count("Weekend event") == 1 and "Кандидаты (2)" in text and "👩 Maya Simmons" in text
+    flat = [b for row in btns for b in row]
+    assert any(b.get("url") == "https://x.zoom.us/j/1" for b in flat)
+    assert {cp.callback_data("g", g) for g in ("all", "male", "female")} <= {b.get("callback_data") for b in flat}
+    assert cp.parse_callback_data("cp:g:female") == ("g", "female")

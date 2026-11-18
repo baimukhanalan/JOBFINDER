@@ -584,6 +584,16 @@ US-residential slot in the moment one is available) WITHOUT degrading what works
   subject+body only (not the DB snippet), so a phrase present only in the snippet won't match. `reclassify_existing()`
   re-reads all 12k Maildir files + commits ONE batch at the very END (all-or-nothing, ~10min, fragile) — for a targeted fix
   reclassify only the affected `kind` bucket in incremental batches (`build_index_row`→`mail_db.update_kinds`, under `sg mail`).
+- **Fake / negated / conditional signals (2026-11-18, `mailcrm.build_index_row` + `_NEUTRALISE_RES`):** (1) an INBOUND
+  message with NO `Received:` header never came through Postfix (written straight into the Maildir — the six fake
+  2026-09-07 TP «Offer of Employment» test files) → kind `other`, so a reindex keeps it out of offers/stats; verified
+  48 745/48 751 inbound rows carry `Received`, the 6 without were exactly the fakes. Test fixtures that build a mail for
+  `build_index_row` MUST add a `Received` header. (2) `classify` blanks NEGATED/CONDITIONAL spans before phrase matching:
+  «not a formal offer of employment», «if you are unable to move forward» (TP national-hire Zoom blast was a «rejection»),
+  «we will reach out to set up/schedule an interview» (Gemini/Oddball acks were «interview»). (3) bare `offer letter` was
+  replaced by `your/attached offer letter`, `offer letter (is) attached` (a phone-interview blast DESCRIBED the future
+  offer letter). Daily admin digest «приглашение ждёт брони >48ч» = `reminders._maybe_booking_digest` (≥10:00 Almaty,
+  marker `logs/iv_booking_digest.json`, invites >21 дн only counted; needs `pm2 restart jobfinder-alan-ivremind`).
 - **Mail-render URL/HTML gotchas** (`_parse_full`/`_msg_card`, dashboard-only restart; tests `test_mailcrm_linkify.py`): a
   `text/plain` body can contain raw HTML → flatten via `_html_to_text` when it matches `_PLAIN_HTML_RE` (a fixed tag whitelist,
   so a bare `<a@b.com>` isn't treated as a tag). `_msg_card` does `_linkify(escape(plain))` and `escape()` turns `<`→`&lt;`, so

@@ -86,6 +86,7 @@ class ClassifierTests(unittest.TestCase):
             msg["From"] = "Recruiter <recruiter@example.com>"
             msg["To"] = "candidate@example.com"
             msg["Subject"] = "Next step"
+            msg["Received"] = "from mx.example.com by mail.takhet.com (Postfix)"
             msg.set_content(("ordinary update " * 30) + " schedule an interview")
             path.write_bytes(msg.as_bytes())
             box = {"id": "p1", "email": "candidate@example.com", "name": "Candidate",
@@ -94,6 +95,54 @@ class ClassifierTests(unittest.TestCase):
                 row = mailcrm.build_index_row(str(path), 0)
             self.assertNotIn("schedule an interview", row["snippet"])
             self.assertEqual(row["kind"], "interview")
+
+
+    def test_inbound_without_received_header_is_not_a_signal(self):
+        # A file dropped straight into the Maildir (no Postfix `Received:`) — e.g. a locally
+        # injected fake «Offer of Employment» — must never count as an offer.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "candidate"
+            (root / "new").mkdir(parents=True)
+            path = root / "new" / "fake-offer"
+            msg = EmailMessage()
+            msg["From"] = "TA <talentacquisition@example.com>"
+            msg["To"] = "candidate@example.com"
+            msg["Subject"] = "Offer of Employment"
+            msg.set_content("We are pleased to offer you the position.")
+            path.write_bytes(msg.as_bytes())
+            box = {"id": "p1", "email": "candidate@example.com", "name": "Candidate",
+                   "maildir": str(root)}
+            with patch.object(mailcrm, "candidates", return_value=[box]), _default_keywords():
+                row = mailcrm.build_index_row(str(path), 0)
+                self.assertEqual(row["kind"], "other")
+                del msg["To"]
+                msg["To"] = "candidate@example.com"
+                msg["Received"] = "from mx.example.com by mail.takhet.com (Postfix)"
+                path.write_bytes(msg.as_bytes())
+                self.assertEqual(mailcrm.build_index_row(str(path), 0)["kind"], "offer")
+
+    def test_negated_and_conditional_phrases_are_neutralised(self):
+        with _default_keywords():
+            # «not a formal offer of employment» + a zoom/hiring invite → not an offer
+            self.assertNotEqual(mailcrm.classify(
+                "Job Opportunity", "This email is an advertisement and not a formal offer of "
+                "employment. All interviews remain contingent."), "offer")
+            # describing a FUTURE offer letter inside a phone-interview blast → interview
+            self.assertEqual(mailcrm.classify(
+                "Phone interview Tomorrow", "Reply so I can schedule an interview. If you accept the job "
+                "you will get emails: - TP offer letter - fingerprint."), "interview")
+            # «disregard if you are unable to move forward» is not a rejection
+            self.assertEqual(mailcrm.classify(
+                "We are hiring", "Disregard this message if you are unable to move forward with "
+                "a start date. Use the link to schedule your interview."), "interview")
+            # an ack that only promises to reach out later is an ack, not an invite
+            self.assertEqual(mailcrm.classify(
+                "Thank you for applying!", "If a good fit, we will reach out to schedule an "
+                "interview."), "ack")
+            # real signals still win
+            self.assertEqual(mailcrm.classify("Offer", "Please sign your offer letter."), "offer")
+            self.assertEqual(mailcrm.classify("Update", "We are unable to move forward with "
+                                              "your application."), "rejection")
 
 
 class ReplyUiTests(unittest.TestCase):

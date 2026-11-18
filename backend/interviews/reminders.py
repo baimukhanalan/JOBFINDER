@@ -104,6 +104,140 @@ def _maybe_weekly_nudge(now: datetime) -> int:
     return sent
 
 
+# ---- daily «приглашение ждёт брони >48ч» admin digest -------------------------------
+# Once a day at ≥10:00 Asia/Almaty the ADMIN bot gets ONE digest of candidates whose furthest
+# stage is `interview`, whose newest invite is older than 48h, who have NO booked собес
+# (no non-cancelled iv_interviews row with a start time or marked done) and whose invite is not
+# EXPLICITLY expired (interview_priority.is_expired — an estimated deadline never expires).
+# Invites older than _DIGEST_MAX_AGE_DAYS are only counted (they are almost always stale blasts).
+# Persisted per-day marker `logs/iv_booking_digest.json` (like the weekly nudge) → once a day,
+# survives a restart.
+_DIGEST_HOUR = 10
+_DIGEST_MIN_AGE_H = 48
+_DIGEST_MAX_AGE_DAYS = 21
+_DIGEST_TOP = 15
+_DIGEST_MARKER = Path(__file__).resolve().parents[2] / "logs" / "iv_booking_digest.json"
+DIGEST_URL = "https://jobs.systeam.kz/mail/candidates?stage=interview&sort=urgency"
+
+
+def booking_digest_items(groups: list, booked: set, now_ts: int,
+                         min_age_h: int = _DIGEST_MIN_AGE_H,
+                         max_age_days: int = _DIGEST_MAX_AGE_DAYS) -> tuple[list, int]:
+    """PURE. From ENRICHED interview groups (interview_priority.enrich_interview_groups) keep the
+    unbooked, >min_age_h-old, not-explicitly-expired ones, urgency-sorted. Returns
+    (fresh_items, n_stale) where stale = older than max_age_days (counted, not listed)."""
+    from backend.tools import interview_priority as ip
+    keep, stale = [], 0
+    for g in groups or []:
+        if (g.get("mailbox") or "").lower() in booked:
+            continue
+        ts = int(g.get("invite_ts") or g.get("iv_ts") or 0)
+        if not ts or now_ts - ts < min_age_h * 3600:
+            continue
+        if ip.is_expired(g):
+            continue
+        if now_ts - ts > max_age_days * 86400:
+            stale += 1
+            continue
+        keep.append(g)
+    return ip.sort_groups(keep, "urgency"), stale
+
+
+def booking_digest_text(items: list, n_stale: int = 0, top: int = _DIGEST_TOP,
+                        now_ts: int | None = None, url: str = DIGEST_URL) -> str:
+    """PURE. Neutral RU digest text for the admin chat (plain text, no parse_mode). Each item may
+    carry company/role (from salary_for_mail), salary_label, invite_ts, booking_url, deadline."""
+    if not items and not n_stale:
+        return ""
+    now_ts = int(now_ts or time.time())
+    lines = [f"📅 Приглашение ждёт брони >48ч: {len(items)}",
+             "Собес без записи, срок не истёк. Сначала срочные."]
+    for i, g in enumerate(items[:top], 1):
+        who = (g.get("mailbox") or "").split("@")[0]
+        what = " · ".join(x for x in ((g.get("company") or "").strip(),
+                                       (g.get("role") or "").strip()) if x)
+        ts = int(g.get("invite_ts") or g.get("iv_ts") or 0)
+        age = f"{max(0, (now_ts - ts) // 86400)} дн" if ts else ""
+        parts = [p for p in (what, g.get("salary_label") or "", f"инвайт {age}" if age else "") if p]
+        if not g.get("deadline_estimated") and g.get("deadline_days") is not None:
+            parts.append(f"осталось {g['deadline_days']} дн")
+        line = f"{i}. {who}" + (" — " + " · ".join(parts) if parts else "")
+        if g.get("booking_url"):
+            b = g["booking_url"]
+            if "utm_" in b:              # tracking-only query string → drop it for readability
+                b = b.split("?", 1)[0]
+            line += f"\n   запись: {b}"
+        lines.append(line)
+    if len(items) > top:
+        lines.append(f"… и ещё {len(items) - top}")
+    if n_stale:
+        lines.append(f"Старше {_DIGEST_MAX_AGE_DAYS} дн (вероятно неактуальны): {n_stale}")
+    lines.append(f"Открыть: {url}")
+    text = "\n".join(lines)
+    if len(text) > 3900:  # Telegram 4096-char cap
+        text = text[:3850].rsplit("\n", 1)[0] + f"\n…\nОткрыть: {url}"
+    return text
+
+
+def _booked_mailboxes(mailboxes: list) -> set:
+    """Mailboxes with a non-cancelled iv_interviews row that has a start time or is marked done."""
+    mbs = [m for m in (mailboxes or []) if m]
+    if not mbs:
+        return set()
+    from backend.tools import mail_db
+    with mail_db._cur() as cur:
+        cur.execute("SELECT DISTINCT lower(mailbox) AS mb FROM iv_interviews WHERE mailbox = ANY(%s) "
+                    "AND status <> 'cancelled' AND (start_ts IS NOT NULL OR done_at IS NOT NULL)",
+                    (mbs,))
+        return {r["mb"] for r in cur.fetchall()}
+
+
+def build_booking_digest(now: datetime) -> str:
+    """Gather the live interview set → enrich → filter → text ('' when nothing to report)."""
+    from backend.tools import mailcrm, interview_priority as ip
+    groups = mailcrm.candidate_groups(stage="interview", limit=2000, offset=0)
+    if not groups:
+        return ""
+    ip.enrich_interview_groups(groups)
+    booked = _booked_mailboxes([g.get("mailbox") for g in groups])
+    now_ts = int(now.timestamp())
+    items, stale = booking_digest_items(groups, booked, now_ts)
+    for g in items[:_DIGEST_TOP]:
+        try:
+            sal = ip.salary_for_mail(g.get("mailbox") or "", g.get("iv_subject") or "")
+            g["company"], g["role"] = sal.get("company") or "", sal.get("role") or ""
+            if sal.get("label"):
+                g["salary_label"] = sal["label"]
+        except Exception:
+            pass
+    return booking_digest_text(items, stale, now_ts=now_ts)
+
+
+def _digest_marker_key(now: datetime) -> str | None:
+    local = slots.to_local(now, slots.DEFAULT_TZ)
+    return local.date().isoformat() if local.hour >= _DIGEST_HOUR else None
+
+
+def _maybe_booking_digest(now: datetime) -> bool:
+    key = _digest_marker_key(now)
+    if not key:
+        return False
+    try:
+        last = str(json.loads(_DIGEST_MARKER.read_text()).get("last") or "")
+    except Exception:
+        last = ""
+    if last == key:
+        return False
+    # marker first: a slow/failed gather must not turn the once-a-day digest into a retry loop
+    try:
+        _DIGEST_MARKER.parent.mkdir(parents=True, exist_ok=True)
+        _DIGEST_MARKER.write_text(json.dumps({"last": key}))
+    except Exception:
+        pass
+    text = build_booking_digest(now)
+    return bool(text) and notify.send_admin(text)
+
+
 # ---- live hiring-event: auto-distribute + join-now reminders -----------------------
 # So no OFFICIALLY-attendable Zoom room leaks unjoined: every ~14 min the daemon (1) re-runs
 # hiring_events.auto_distribute (assigns fresh live candidates to available interviewers) and
@@ -286,6 +420,12 @@ def tick() -> int:
         _maybe_weekly_nudge(now)
     except Exception as e:
         logger.warning("tick: weekly nudge failed: %s", e)
+
+    # ADDITIVE: daily ~10:00 Almaty admin digest «приглашение ждёт брони >48ч». Fully guarded.
+    try:
+        _maybe_booking_digest(now)
+    except Exception as e:
+        logger.warning("tick: booking digest failed: %s", e)
 
     # ADDITIVE: throttled (~14 min) auto-distribute of live hiring-event rooms to available
     # interviewers + join-now DM reminders. Fully guarded — never affects the reminder pass below.

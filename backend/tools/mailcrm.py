@@ -42,7 +42,7 @@ MAX_BODY = 200_000
 # ---- classification (RU/EN, offer > rejection > interview > ack > other) ----
 # Rules are phrases, not regexes: they are editable from /mail/keywords and each
 # saved phrase has transparent "text contains phrase" semantics.
-CLASSIFIER_VERSION = "2026-09-26-kw-expand-fix-forward-falsepos"
+CLASSIFIER_VERSION = "2026-11-18-neutralise-negated-conditional-no-received"
 KEYWORDS_FILE = ROOT / "uploads" / "mail_keywords.json"
 # `code` is a transactional bucket for the ATS "here is your security/verification code"
 # emails (Greenhouse's "Security code for your application to X", ~half of what used to be
@@ -62,7 +62,7 @@ DEFAULT_KEYWORDS = {
     # being missed (Salmon HR-interview invite, GoFasti "won't be able to move forward").
     "interview": [
         "interview invitation", "invitation to interview", "invitation to an interview",
-        "invitation to a technical interview", "hr interview", "schedule your interview", "to schedule your interview", "phone screen invitation", "invite you to an interview",
+        "invitation to a technical interview", "hr interview", "join our zoom room", "schedule your interview", "to schedule your interview", "phone screen invitation", "invite you to an interview",
         "invite you for an interview", "invite you to schedule", "would like to invite you to an interview",
         "schedule an interview", "schedule a first interview", "confirmation of your upcoming interview",
         "choose a time for your interview", "select a time for your interview",
@@ -81,7 +81,8 @@ DEFAULT_KEYWORDS = {
         "хотим пригласить вас на интервью", "назначим созвон", "давайте назначим встречу",
     ],
     "offer": [
-        "offer letter", "pleased to offer", "we are pleased to offer you",
+        "your offer letter", "attached offer letter", "offer letter attached",
+        "offer letter is attached", "pleased to offer", "we are pleased to offer you",
         "would like to offer you", "extend you an offer", "extend an offer of employment",
         "offer of employment", "offer you the position", "your job offer",
         "employment offer", "formal offer",
@@ -240,8 +241,31 @@ def classifier_version() -> str:
     return f"{CLASSIFIER_VERSION}:{hashlib.sha1(payload).hexdigest()[:12]}"
 
 
+# NEGATED / CONDITIONAL spans that contain a keyword phrase but state the OPPOSITE (2026-11-18).
+# Blanked out of the normalised text BEFORE phrase matching, so the phrase lists stay plain
+# substrings. Each pattern is narrow — it only removes the span that contradicts the phrase:
+#  * «This email is ... NOT a formal offer of employment» (TP recruiter blast) → not an offer;
+#  * «disregard this message if you are UNABLE TO MOVE FORWARD with a start date» (TP national-
+#    hire blast that invites to a Zoom interview) → not a rejection;
+#  * «If ... a good fit, WE WILL REACH OUT TO SET UP AN INTERVIEW» (Gemini/Oddball acks) → an ack,
+#    not an interview invitation.
+_NEUTRALISE_RES = (
+    re.compile(r"\b(?:not|never) (?:a |an |the )?(?:formal |official |final |actual |real |job )?"
+               r"offer(?: of employment| letter)?\b"),
+    re.compile(r"\bif (?:you are|you're|you) (?:unable|not able) to move forward\b"),
+    re.compile(r"\b(?:we|our team|a recruiter|someone)(?: will|'ll) (?:reach out|contact you|be in touch|"
+               r"get in touch|follow up)(?: with you)? to (?:set up|schedule|arrange) (?:an|a) interview\b"),
+)
+
+
+def _neutralise(text: str) -> str:
+    for rx in _NEUTRALISE_RES:
+        text = rx.sub(" ", text)
+    return text
+
+
 def classify(subject: str, body: str) -> str:
-    text = _normalise_phrase(f"{subject or ''}\n{body or ''}")
+    text = _neutralise(_normalise_phrase(f"{subject or ''}\n{body or ''}"))
     rules = keyword_rules()
     for kind in KEYWORD_KINDS:
         if any(phrase in text for phrase in rules[kind]):
@@ -934,15 +958,24 @@ def build_index_row(path: str, seen: int) -> dict | None:
         booking_url, booking_provider = interview_priority.booking_link(subj, full_text)
     except Exception:
         booking_url, booking_provider = None, None
+    outbound = from_email.lower() == box["email"]
+    kind = _kind_with_done_override(subj, full_text, box["email"], from_email)
+    # An INBOUND message with NO `Received:` header never came through Postfix — it was written
+    # straight into the Maildir (a locally injected test mail, e.g. the six fake 2026-09-07 TP
+    # «Offer of Employment» files). Every real delivery carries one (verified 48 745/48 751 inbound
+    # rows on 2026-11-18; the 6 without were exactly the fakes). Never count it as a recruiter
+    # signal — kind 'other' — so a reindex keeps it out of offers/interviews/stats.
+    if not outbound and not msg.get_all("Received"):
+        kind = "other"
     return {
         "mailbox": box["email"], "candidate": box["name"], "candidate_id": box["id"],
         "path": path, "path_hash": _pid(path),
         "from_name": _display_name(frm), "from_email": from_email,
         "subject": subj, "snippet": snip,
-        "kind": _kind_with_done_override(subj, full_text, box["email"], from_email),
+        "kind": kind,
         "thread_key": _norm_subject(subj),
         "has_att": any(_is_attachment(p) for p in msg.walk()),
-        "outbound": from_email.lower() == box["email"],
+        "outbound": outbound,
         "date_ts": _date_ts(msg, path), "seen": bool(seen),
         "booking_url": booking_url, "booking_provider": booking_provider,
     }

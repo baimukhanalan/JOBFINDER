@@ -57,6 +57,11 @@ def available() -> bool:
     return _env("HARVEST_CLAUDE_SOLVER") == "1" and bool(_bin())
 
 
+_NEUTRAL_CWD = os.path.join(os.path.expanduser("~"), ".cache", "jf_claude_cli")
+_SYSTEM = ("You answer job-assessment items exactly as instructed in the user message. Use the Read tool only "
+           "to view an image path the message gives. Output only what is asked.")
+
+
 def _run(prompt: str, timeout: float | None = None, model: str | None = None) -> str | None:
     b = _bin()
     if not b:
@@ -66,10 +71,16 @@ def _run(prompt: str, timeout: float | None = None, model: str | None = None) ->
     env = dict(os.environ)
     env["PATH"] = os.path.expanduser("~/.local/bin") + ":" + env.get("PATH", "")
     try:
+        # ISOLATED call: from the repo cwd `claude -p` loads the 280KB project CLAUDE.md + user memory +
+        # MCP servers into EVERY call (~131k tokens for a one-number answer, measured). A neutral cwd + no
+        # setting sources / MCP / session file + a one-line system prompt costs ~2k (measured).
+        os.makedirs(_NEUTRAL_CWD, exist_ok=True)
         p = subprocess.run(
-            [b, "-p", prompt, "--allowedTools", "Read", "--model", model or _model()],
+            [b, "-p", prompt, "--tools", "Read", "--allowedTools", "Read", "--setting-sources", "",
+             "--strict-mcp-config", "--no-session-persistence", "--system-prompt", _SYSTEM,
+             "--model", model or _model()],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=env, timeout=timeout or _timeout(), text=True)
+            env=env, timeout=timeout or _timeout(), text=True, cwd=_NEUTRAL_CWD)
         out = (p.stdout or "").strip()
         if not out:
             log.info("[claude-cli] empty output (rc=%s): %s", p.returncode, (p.stderr or "")[:120])
@@ -94,6 +105,7 @@ def _pick_num(out: str | None, n: int) -> int | None:
 
 
 def solve_vision_mcq(image_path: str, n: int, question: str = "", odd_one_out: bool = False) -> int | None:
+    image_path = os.path.abspath(image_path)    # the CLI runs from a neutral cwd
     if not pathlib.Path(image_path).exists():
         return None
     if odd_one_out:

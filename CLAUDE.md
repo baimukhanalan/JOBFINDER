@@ -456,6 +456,10 @@ US-residential slot in the moment one is available) WITHOUT degrading what works
   now tries `bank.similar_answer` first (content-word Jaccard ≥0.45 over keyed hallo video/speaking items; 0.33+ was
   still the same topic in a sample) and banks the reuse under the exact key (`source=similar_reuse`); ~61% of drafts
   would have reused. Read-aloud items never reach it (`is_open_spoken` gate). Tests: `test_bank_similar_answer.py`.
+- **`claude -p` from the repo cwd loads the 280KB CLAUDE.md + memory + MCP into EVERY call** (~131k tokens for a
+  one-number answer, measured; Haiku presolve did ~4k calls = ~450M cache-write tokens in 2 days). `claude_cli_solver._run`
+  + `tailor._claude_cli_complete` now run from `~/.cache/jf_claude_cli` with `--setting-sources "" --strict-mcp-config
+  --no-session-persistence --system-prompt …` (~2k tokens/call). Image paths must be ABSOLUTE (neutral cwd).
 - **`upsert_jobs` drops out-of-range salary** (non-numeric or ≥10M) — a NUMERIC(10,2) overflow used to abort the WHOLE collect.
 - **Maximus `_maximus_params`** sends `conditionalLinkConfig` only when the widget config has it (else HTTP 500 → 0 rows).
 - **Alorica moved to the Bling API** (`POST alorica-api.bling-ai.com/alorica-service/api/req/external/filter`, `workType=Remote`);

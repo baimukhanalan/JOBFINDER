@@ -137,9 +137,15 @@ def _claude_cli_complete(prompt: str) -> str | None:
     try:
         # `--allowedTools ""` = NO tools: a pure text completion that CANNOT read files/run
         # commands — it only sees the prompt text (the résumé + JD are embedded in it).
-        p = subprocess.run([b, "-p", prompt, "--model", model, "--allowedTools", ""],
+        # neutral cwd + no setting sources/MCP/session: from the repo cwd every call also loaded the
+        # 280KB CLAUDE.md (~131k tokens per call, measured; isolated ~2k).
+        _cwd = os.path.join(os.path.expanduser("~"), ".cache", "jf_claude_cli")
+        os.makedirs(_cwd, exist_ok=True)
+        p = subprocess.run([b, "-p", prompt, "--model", model, "--tools", "", "--allowedTools", "",
+                            "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence",
+                            "--system-prompt", "You are a careful résumé and job-application writer."],
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, env=env, timeout=to, text=True)
+                           stderr=subprocess.PIPE, env=env, timeout=to, text=True, cwd=_cwd)
         out = (p.stdout or "").strip()
         if not out:
             logger.warning("claude CLI empty output (rc=%s): %s", p.returncode, (p.stderr or "")[:120])

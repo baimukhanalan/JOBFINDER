@@ -122,11 +122,18 @@ async def _open_prompt_answer(platform: str, q: str, mailbox: str = "") -> str:
     from backend.tools.assessment_harvester import presolve
     if platform != "hallo" or not presolve.is_open_spoken(q):       # Hallo-scoped (other lanes unchanged)
         return ""
-    try:
-        txt = await answer_key.spoken_answer(q)
+    txt, src = None, "live_llm_spoken"
+    try:                                          # a paraphrase of an already-answered prompt -> reuse it
+        sim = bank.similar_answer(platform, q)
+        if sim:
+            txt, src = sim["text"].strip(), "similar_reuse"
     except Exception:
         txt = None
-    src = "live_llm_spoken"
+    if not txt:
+        try:
+            txt = await answer_key.spoken_answer(q)
+        except Exception:
+            txt = None
     if not txt:                                   # local model down -> subscription CLI (opt-in)
         try:
             from backend.tools.assessment_harvester import presolve
@@ -143,7 +150,8 @@ async def _open_prompt_answer(platform: str, q: str, mailbox: str = "") -> str:
                                           "needs_vision": False, "ts": bank._now()})
     except Exception:
         pass
-    logger.info("[%s] spoken answer drafted (%d words) for %r", mailbox, len(txt.split()), q[:60])
+    logger.info("[%s] spoken answer %s (%d words) for %r", mailbox,
+                "reused" if src == "similar_reuse" else "drafted", len(txt.split()), q[:60])
     return txt
 
 

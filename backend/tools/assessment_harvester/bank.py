@@ -165,6 +165,40 @@ def answer_for(platform: str, question: str, option_texts: list[str], msig: str 
     return (e or {}).get("answer_key")
 
 
+_SIM_STOP = frozenset(
+    "a an the and or of to in on for you your it is was that this what how when with about from at by as be "
+    "are were do did explain describe tell story time".split())
+
+
+def _content_tokens(s: str) -> frozenset:
+    return frozenset(w for w in _re.findall(r"[a-z']+", (s or "").lower()) if len(w) > 2 and w not in _SIM_STOP)
+
+
+def similar_answer(platform: str, question: str, item_types: tuple = ("video", "speaking"),
+                   min_jaccard: float = 0.45) -> dict | None:
+    """Best keyed answer for a PARAPHRASED open prompt (Hallo rewords the same prompt on every invite,
+    so an exact-key lookup misses and the answer was re-drafted each time). Content-word Jaccard over
+    the banked keyed items of `item_types`; returns the answer_key of the closest one >= min_jaccard."""
+    qt = _content_tokens(question)
+    if not qt:
+        return None
+    best, best_ak = 0.0, None
+    pref = f"{platform}::"
+    for k, e in _load().get("items", {}).items():
+        if not k.startswith(pref) or e.get("item_type") not in item_types:
+            continue
+        ak = e.get("answer_key")
+        if not isinstance(ak, dict) or not (ak.get("text") or "").strip():
+            continue
+        et = _content_tokens(k[len(pref):].split("||", 1)[0])
+        if not et:
+            continue
+        j = len(qt & et) / len(qt | et)
+        if j > best:
+            best, best_ak = j, ak
+    return best_ak if best >= min_jaccard else None
+
+
 def size() -> int:
     return len(_load().get("items", {}))
 

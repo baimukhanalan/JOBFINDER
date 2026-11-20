@@ -451,6 +451,11 @@ US-residential slot in the moment one is available) WITHOUT degrading what works
   solver is funded (or `HARVEST_CLAUDE_SOLVER=1`). Tests: `test_hallo_adapter.py`.
   Backlog drain = pm2 **`jobfinder-hallo-drain`** (`parallel_hallo_drain`, see the Harvester section) — the single-lane
   `10,30,50` `harvest_runner --platform hallo --limit 3` cron was REMOVED 2026-11-17 (couldn't keep up with ~100 invites/day).
+- **Hallo open prompts are PARAPHRASED per invite** (same topic, reworded tail), so the exact-key bank lookup
+  missed and every recurrence was re-drafted by the LLM (1586 drafts, one prompt up to 10×). `core._open_prompt_answer`
+  now tries `bank.similar_answer` first (content-word Jaccard ≥0.45 over keyed hallo video/speaking items; 0.33+ was
+  still the same topic in a sample) and banks the reuse under the exact key (`source=similar_reuse`); ~61% of drafts
+  would have reused. Read-aloud items never reach it (`is_open_spoken` gate). Tests: `test_bank_similar_answer.py`.
 - **`upsert_jobs` drops out-of-range salary** (non-numeric or ≥10M) — a NUMERIC(10,2) overflow used to abort the WHOLE collect.
 - **Maximus `_maximus_params`** sends `conditionalLinkConfig` only when the widget config has it (else HTTP 500 → 0 rows).
 - **Alorica moved to the Bling API** (`POST alorica-api.bling-ai.com/alorica-service/api/req/external/filter`, `workType=Remote`);

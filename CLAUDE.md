@@ -460,6 +460,10 @@ US-residential slot in the moment one is available) WITHOUT degrading what works
   one-number answer, measured; Haiku presolve did ~4k calls = ~450M cache-write tokens in 2 days). `claude_cli_solver._run`
   + `tailor._claude_cli_complete` now run from `~/.cache/jf_claude_cli` with `--setting-sources "" --strict-mcp-config
   --no-session-persistence --system-prompt …` (~2k tokens/call). Image paths must be ABSOLUTE (neutral cwd).
+- **Hallo Sales best/worst SJT replay cache** (`assessment_harvester/bw_cache.py`, `data/hallo_bw_cache.json`): items are
+  regenerated per candidate (reworded scenario, reshuffled responses) and were LLM-solved every time (~280/day). Solved picks
+  are stored by response TEXT and replayed when scenario Jaccard >=0.5 and every response maps one-to-one at >=0.6.
+  Sumrak `sumrak-smart` Claude tier switched opus-4-8 -> sonnet-5-5 (2026-11-22, `/home/projects/LLM/app/claude_adapter.py`).
 - **`upsert_jobs` drops out-of-range salary** (non-numeric or ≥10M) — a NUMERIC(10,2) overflow used to abort the WHOLE collect.
 - **Maximus `_maximus_params`** sends `conditionalLinkConfig` only when the widget config has it (else HTTP 500 → 0 rows).
 - **Alorica moved to the Bling API** (`POST alorica-api.bling-ai.com/alorica-service/api/req/external/filter`, `workType=Remote`);

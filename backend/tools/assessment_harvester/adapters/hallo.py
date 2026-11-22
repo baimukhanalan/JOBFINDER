@@ -742,6 +742,14 @@ class HalloAdapter(Adapter):
         # pick doesn't enable Next.
         texts = [r.get("text") or "" for r in rows]
         if any(len(t) > 3 for t in texts):
+            from backend.tools.assessment_harvester import bw_cache
+            try:                              # already solved this (or a reworded twin) -> replay, no LLM
+                bw = bw_cache.lookup(scenario, texts)
+                if bw is not None and await _try(bw[0], bw[1]):
+                    logger.info("[hallo] sales best/worst REPLAYED from cache best=%d worst=%d", bw[0], bw[1])
+                    return True
+            except Exception:
+                pass
             try:
                 from backend.tools.assessment_harvester import openai_solver
                 if openai_solver.available():
@@ -749,6 +757,7 @@ class HalloAdapter(Adapter):
                     bw = await asyncio.to_thread(openai_solver.solve_best_worst, scenario, texts)
                     if bw is not None and await _try(bw[0], bw[1]):
                         logger.info("[hallo] sales best/worst SOLVED (strong model) best=%d worst=%d", bw[0], bw[1])
+                        bw_cache.store(scenario, texts, bw[0], bw[1])
                         return True
             except Exception:
                 pass
@@ -757,6 +766,7 @@ class HalloAdapter(Adapter):
                 bw = await _ak.best_worst(scenario, texts)
                 if bw is not None and await _try(bw[0], bw[1]):
                     logger.info("[hallo] sales best/worst SOLVED (local model) best=%d worst=%d", bw[0], bw[1])
+                    bw_cache.store(scenario, texts, bw[0], bw[1])
                     return True
             except Exception:
                 pass

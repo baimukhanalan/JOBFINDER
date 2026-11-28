@@ -272,6 +272,9 @@ def _prep_now(iv: dict) -> dict:
                f'--no-first-run --no-default-browser-check "{url}" >/dev/null 2>&1 & disown; '
                'echo prep_now_ok')
         out["open"] = _ssh(["sh", "-lc", cmd], timeout=40)
+        # one-glance prep screen in Safari: state · Almaty time-diff + live clocks · event days/hours
+        # (in Almaty) · Zoom. The owner's «вся инфа про кандидата» ask (2026-11-28).
+        out["infocard"] = cockpit_prep.open_infocard(iv["mailbox"], iv_row=iv)
     except Exception as e:
         logger.warning("cockpit_wake: _prep_now failed for %s: %s", iv.get("mailbox"), e)
         out["error"] = str(e)

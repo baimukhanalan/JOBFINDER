@@ -1696,6 +1696,18 @@ amcat,hallo,harver,taleo}.py`. CLI `harvest_runner.py --platform amcat --limit 1
   (no `To:` line; `draft_email` reuses `body`). Tests: `test_hallo_presolved_replay.py`.
 
 ## Interview Scheduler & Responsible Cabinet (`backend/interviews/`)
+
+- **Cockpit INFO CARD on «Буду» confirm (2026-11-28, `interviews/cockpit_infocard.py`).** On the
+  Telegram «✅ Буду за маком Алана» tap the Mac now ALSO opens a one-glance Safari card
+  (`cockpit_prep.open_infocard` → `cockpit_wake._prep_now`, alongside Natively + the Zoom Chrome):
+  the candidate's STATE, the Almaty TIME-DIFF + live clocks in BOTH zones (`state_timezone`,
+  DST-correct via ZoneInfo; Almaty=UTC+5, state→IANA map), and the EVENT DAYS/HOURS converted to
+  Almaty (reuses `cockpit_plan.parse_event_hours`, e.g. «Сб 10:00–14:00 EST (= 20:00–00:00 Алматы)»).
+  **GOTCHA: `_best_invite` picks the real «hiring event» invite over a NEWER assessment/autoreply from
+  the same icims/TP sender** (ORDER BY `subject ILIKE '%hiring event%'` DESC first) — else the schedule
+  parsed empty. Works for hiring-event candidates too (kind='other' → build_pack's invite fields are
+  empty → company/role/subject filled from the invite via `cockpit_plan.org_of`/`hiring_events.extract_role`).
+  Static card (no scripts), neutral RU. Tests: `test_cockpit_infocard.py`.
 Assign an incoming interview (`kind=interview` mail) into a free slot of a "responsible" (the human who attends as the persona).
 **Visibility == assignment** (a responsible sees a persona's mail ONLY because an `iv_interviews` row links them). **Per-person timezones:** `iv_responsibles.tz` (auto-detected via `/cabinet/tz`); availability is wall-clock in
 that zone, the «Собес» grid drawn in the OPERATOR's zone (`?tz=`). Bridge = absolute UTC intervals (`slots.*`); `start_ts` stays tz-aware UTC.

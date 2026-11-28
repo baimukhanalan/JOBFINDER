@@ -109,6 +109,40 @@ def stage_to_mac(manifest: dict, resume_path: str | None) -> dict:
     return results
 
 
+def open_infocard(mailbox: str, iv_row: dict | None = None, *, open_in: str = "Safari") -> dict:
+    """Render the candidate INFO CARD (state · Almaty time-diff + live clocks · event days/hours in
+    Almaty · Zoom) → scp it to the Mac → open it in Safari. So on a «Буду» confirm the owner gets a
+    one-glance prep screen. Guarded: Mac offline / build error is a soft failure, never raises."""
+    out = {"staged": None, "opened": None, "mac_online": False}
+    try:
+        from backend.interviews import cockpit_infocard
+        info = cockpit_infocard.build_info(mailbox, iv_row=iv_row)
+        with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False, encoding="utf-8") as tf:
+            tf.write(cockpit_infocard.render_card_html(info))
+            tmp = tf.name
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"build: {e}"}
+    remote = f"{MAC_INBOX}/{mailbox}/info.html"
+    try:
+        ok, _ = _run(["ssh", "-o", "ConnectTimeout=20", "-o", "BatchMode=yes", MAC_SSH,
+                      f"mkdir -p {MAC_INBOX}/{mailbox}"], timeout=40)
+        out["mac_online"] = ok
+        if ok:
+            sok, _ = _run(["scp", "-o", "ConnectTimeout=20", "-o", "BatchMode=yes", tmp,
+                           f"{MAC_SSH}:{remote}"], timeout=40)
+            out["staged"] = sok
+            if sok:
+                ook, _ = _run(["ssh", "-o", "ConnectTimeout=20", "-o", "BatchMode=yes", MAC_SSH,
+                               f"open -a {open_in} {remote}"], timeout=30)
+                out["opened"] = ook
+    finally:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+    return out
+
+
 _CLEANED = os.path.join(os.path.dirname(__file__), "..", "data", "cockpit_cleaned.json")
 
 

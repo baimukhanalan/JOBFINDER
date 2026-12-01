@@ -2319,6 +2319,16 @@ except Exception:
     logging.getLogger(__name__).warning("hiring-events routes unavailable", exc_info=True)
 
 
+# Ready-interviews board under /ready: ONLY собесы that already arrived with a live
+# scheduling/join link (pulled from the full email body, liveness-checked) — click → attend,
+# no browsing. Admin-gated (links are our personas' real invites). Guarded include.
+try:
+    from backend.interviews.routes_ready import router as iv_ready_router
+    app.include_router(iv_ready_router)
+except Exception:
+    logging.getLogger(__name__).warning("ready-board routes unavailable", exc_info=True)
+
+
 # In-app admin login + a fail-closed auth gate over every non-allowlisted route
 # (redirects to /login without a valid admin session). ADDITIVE; nginx basic-auth still
 # sits in front for now.

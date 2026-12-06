@@ -50,6 +50,12 @@ class Settings(BaseSettings):
     admin_bot_token: str = ""                # dedicated Telegram token for ADMIN-only alerts (new offers/interviews + walk-in reminders); separate from the responsible-facing iv_bot_token
     admin_chat_id: str = ""                   # chat_id the admin bot delivers to (the owner who pressed Start); falls back to telegram_chat_id
     hiring_site_token: str = ""               # shared bearer token for the PUBLIC /hiring-events/site/* API (wesimplify funnel); self-auth, chmod-600 .env
+    # Tailor LLM primary-brain knobs (read from .env; tailor backfills these into os.environ so
+    # its os.getenv-based reads work in pm2/cron processes, which don't auto-load .env).
+    tailor_llm_primary: str = ""              # "claude_cli" = claude -p subscription is the MAIN tailor LLM (Sumrak fallback); "" = default (claude_cli when tailor_claude_cli on, else sumrak)
+    tailor_claude_cli: str = "0"              # "1" enables the claude -p subscription path
+    tailor_claude_model: str = "claude-haiku-4-5-20251001"
+    tailor_claude_timeout: str = "150"
 
     class Config:
         env_file = str(ENV_FILE)

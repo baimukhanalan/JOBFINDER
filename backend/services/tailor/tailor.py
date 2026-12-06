@@ -16,6 +16,15 @@ from backend.services.tailor import keywords as kw
 
 logger = logging.getLogger(__name__)
 
+# backend/.env is loaded by pydantic into `settings`, NOT into os.environ — so the os.getenv-based
+# TAILOR_* knobs below would be inert in pm2/cron processes (which don't auto-load .env). Backfill
+# them from settings with setdefault (an explicit process-env value still wins) so the primary-LLM
+# swap set in .env actually takes effect everywhere tailor runs.
+for _tk in ("tailor_llm_primary", "tailor_claude_cli", "tailor_claude_model", "tailor_claude_timeout"):
+    _tv = getattr(settings, _tk, None)
+    if _tv not in (None, ""):
+        os.environ.setdefault(_tk.upper(), str(_tv))
+
 # --- LLM circuit-breaker (per-process) -------------------------------------------------
 # When the local LLM 5xx's PERSISTENTLY (e.g. the Codex/Sumrak provider refresh token has
 # expired), the naive retry burns 2+4+8+16 = 30s PER CALL before the caller falls back to

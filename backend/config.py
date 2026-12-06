@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     do_api_key: str = ""
     # Local OpenAI-compatible LLM (Sumrak AI on :8080) for résumé tailoring — no external key needed
     llm_url: str = "http://127.0.0.1:8080/v1"
-    llm_key: str = "sk-sumrak-ai"
+    llm_key: str = ""
     llm_model: str = "sumrak-smart"
     # Candidate mailboxes.  "mailpit" = local throwaway sink (nothing real arrives);
     # "mailgun" = real inbound mail via a Mailgun catch-all route + stored messages.
@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     iv_bot_token: str = ""                   # dedicated Telegram token for the interview notifier (falls back to telegram_bot_token)
     admin_bot_token: str = ""                # dedicated Telegram token for ADMIN-only alerts (new offers/interviews + walk-in reminders); separate from the responsible-facing iv_bot_token
     admin_chat_id: str = ""                   # chat_id the admin bot delivers to (the owner who pressed Start); falls back to telegram_chat_id
+    hiring_site_token: str = ""               # shared bearer token for the PUBLIC /hiring-events/site/* API (wesimplify funnel); self-auth, chmod-600 .env
 
     class Config:
         env_file = str(ENV_FILE)

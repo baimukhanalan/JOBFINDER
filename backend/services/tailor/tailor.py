@@ -330,6 +330,20 @@ def _llm_complete(prompt: str) -> str:
     and without this those answers silently drop to the [review] queue, which is
     why the application looked "not fully assembled".
     """
+    # PRIMARY-LLM SWAP (owner 2026-12-06): replace the local Sumrak router with the
+    # subscription account as the MAIN brain. `TAILOR_LLM_PRIMARY=claude_cli` (default when
+    # TAILOR_CLAUDE_CLI is enabled) tries the `claude -p` subscription FIRST; Sumrak stays as
+    # the fallback only if the CLI is unavailable / returns empty. No API cost; no Codex-token
+    # expiry dependency (the reason Sumrak kept dying). Set TAILOR_LLM_PRIMARY=sumrak to revert.
+    _primary = (os.getenv("TAILOR_LLM_PRIMARY", "")
+                or ("claude_cli" if (os.getenv("TAILOR_CLAUDE_CLI", "0") or "0").strip().lower()
+                    in ("1", "true", "yes", "on") else "sumrak")).strip().lower()
+    if _primary in ("claude_cli", "claude", "cli"):
+        cli = _claude_cli_complete(prompt)
+        if cli:
+            return cli
+        # CLI unavailable/empty → fall through to Sumrak (if configured) or the API below.
+
     if settings.llm_url:
         global _llm_fail_cycles
         import httpx

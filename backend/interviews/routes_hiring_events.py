@@ -12,9 +12,11 @@ into ``iv_interviews``, so the interview pool stays clean.
 """
 from __future__ import annotations
 
+import hmac
+import os
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, Form
+from fastapi import APIRouter, Depends, Form, Header
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                RedirectResponse, Response)
 
@@ -22,6 +24,90 @@ from backend.interviews import auth
 from backend.tools import hiring_events
 
 router = APIRouter()
+
+
+# ---- PUBLIC site API (token-guarded, NOT admin-session) ----------------------------
+# The wesimplify funnel (registration → @abekemyn gate → briefing → board) needs the
+# hiring-event data + résumé PDFs WITHOUT an operator login. These `/hiring-events/site/*`
+# routes self-authenticate with a shared bearer token (`HIRING_SITE_TOKEN`, backend/.env,
+# chmod 600) — the same self-auth pattern as the browser-extension endpoints — and are on
+# the dash_auth public bypass. PII (résumé + phone) is served ONLY on a valid token, so the
+# funnel server (which holds the token) gates it behind its own registration/subscription/
+# briefing flow; the token NEVER reaches the visitor's browser.
+
+def _site_token() -> str:
+    # Prefer config.settings (loads backend/.env) and fall back to the process env.
+    try:
+        from backend.config import settings as _s
+        tok = (getattr(_s, "hiring_site_token", "") or "").strip()
+        if tok:
+            return tok
+    except Exception:
+        pass
+    return (os.getenv("HIRING_SITE_TOKEN") or "").strip()
+
+
+def _token_ok(authorization: str | None, x_site_token: str | None) -> bool:
+    want = _site_token()
+    if not want:
+        return False  # fail-closed: unconfigured ⇒ no public access
+    got = (x_site_token or "").strip()
+    if not got and authorization:
+        a = authorization.strip()
+        got = a[7:].strip() if a.lower().startswith("bearer ") else a
+    return bool(got) and hmac.compare_digest(got, want)
+
+
+@router.get("/hiring-events/site/export")
+def hiring_events_site_export(
+        authorization: str | None = Header(default=None),
+        x_site_token: str | None = Header(default=None, alias="X-Site-Token"),
+        resolve: int = 1) -> JSONResponse:
+    """Token-guarded JSON snapshot for the public funnel board (events + candidates with
+    name/state/age/phone + an opaque résumé token). 401 without a valid token."""
+    if not _token_ok(authorization, x_site_token):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    try:
+        data = hiring_events.export_for_site(resolve=bool(resolve))
+    except Exception:
+        data = {"generated_ts": 0, "events": []}
+    return JSONResponse(data)
+
+
+@router.get("/hiring-events/site/resume")
+def hiring_events_site_resume(
+        token: str = "",
+        authorization: str | None = Header(default=None),
+        x_site_token: str | None = Header(default=None, alias="X-Site-Token")):
+    """Token-guarded résumé PDF stream by the opaque candidate token (never the raw mailbox).
+    401 without a valid site token; 404 when the candidate token resolves no résumé."""
+    if not _token_ok(authorization, x_site_token):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    tok = (token or "").strip()
+    try:
+        path, fname, _mbx = hiring_events.resume_pdf_by_token(tok)
+    except Exception:
+        path, fname = None, "resume.pdf"
+    if path:
+        return FileResponse(path, media_type="application/pdf", filename=fname)
+    # fall back to a fresh render from persona.json if the PDF isn't on disk
+    try:
+        for g in hiring_events.grouped_events(resolve=False):
+            for inv in g.get("invites") or []:
+                mbx = inv.get("mailbox") or ""
+                if mbx and hiring_events._candidate_token(mbx) == tok:
+                    persona = hiring_events.load_persona(mbx)
+                    resume = ((persona or {}).get("profile") or {}).get("resume") \
+                        or (persona or {}).get("resume") or {}
+                    from backend.tools import drafts_ui
+                    pdf = drafts_ui.render_resume_pdf(resume)
+                    if pdf:
+                        return Response(content=pdf, media_type="application/pdf",
+                                        headers={"Content-Disposition":
+                                                 f'attachment; filename="{fname}"'})
+    except Exception:
+        pass
+    return JSONResponse({"error": "not found"}, status_code=404)
 
 
 def _parse_join(raw: str, me: dict | None):

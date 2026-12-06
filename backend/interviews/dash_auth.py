@@ -137,7 +137,12 @@ def _public_asset(path: str) -> bool:
     volunteer their phone as a Tailscale exit node; it must reach its handler with no admin session."""
     return (path.startswith("/static/") or path == "/sw.js"
             or path == "/manifest.webmanifest"
-            or path == "/join" or path.startswith("/join/"))
+            or path == "/join" or path.startswith("/join/")
+            # Token-guarded PUBLIC hiring-events site API for the wesimplify funnel: these
+            # self-authenticate with HIRING_SITE_TOKEN inside the handler (like the extension
+            # endpoints), so they must bypass the admin-session gate. The admin HTML page and
+            # the mailbox-keyed /hiring-events/resume stay gated.
+            or path.startswith("/hiring-events/site/"))
 
 
 def _hiring_events_path(path: str) -> bool:

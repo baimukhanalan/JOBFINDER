@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Проверка камеры</title>
+<style>
+  :root{color-scheme:light dark;--bg:#0e1512;--card:#121b17;--line:#24332b;--fg:#e8f2ec;--mut:#9fb3a8;--ok:#36c08a;--bad:#ff6b6b;--warn:#f5c451;--acc:#2f9e6b}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,Segoe UI,Roboto,sans-serif;
+       padding:max(16px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) 40px max(16px,env(safe-area-inset-left))}
+  h1{font-size:19px;margin:8px 0 2px}
+  .sub{color:var(--mut);font-size:13px;margin:0 0 16px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin:0 0 14px;max-width:860px}
+  video{width:100%;max-width:420px;border-radius:12px;background:#000;aspect-ratio:16/9;object-fit:contain;border:1px solid var(--line)}
+  button{height:46px;padding:0 22px;border:none;border-radius:999px;background:var(--acc);color:#fff;font-weight:600;font-size:15px;cursor:pointer}
+  button.ghost{background:transparent;border:1px solid var(--line);color:var(--fg)}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:12px 0}
+  .verdict{font-size:16px;font-weight:700;margin:10px 0}
+  .kv{font-size:13px;margin:3px 0}
+  .kv b{color:var(--mut);font-weight:600}
+  .ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+  textarea{width:100%;min-height:260px;background:#0a110e;color:#bfe8d2;border:1px solid var(--line);
+           border-radius:10px;padding:12px;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre;overflow:auto}
+  .pill{display:inline-block;font-size:11px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);color:var(--mut)}
+  .big{font-size:13px}
+  canvas{display:none}
+  label.sel{display:block;margin:8px 0;color:var(--mut)}
+  select{width:100%;max-width:420px;height:40px;background:#0a110e;color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:0 10px}
+</style>
+</head>
+<body>
+  <h1>Проверка камеры</h1>
+  <p class="sub">Показывает всё, что система собеседования видит о вашей камере. Разрешите доступ, выберите камеру — и нажмите «Снять отпечаток».</p>
+
+  <div class="card">
+    <video id="v" playsinline autoplay muted></video>
+    <label class="sel">Камера:
+      <select id="camsel"><option value="">— сначала разрешите доступ —</option></select>
+    </label>
+    <div class="row">
+      <button id="start">Разрешить доступ</button>
+      <button id="snap" class="ghost" disabled>Снять отпечаток</button>
+      <button id="copy" class="ghost" disabled>Скопировать отчёт</button>
+    </div>
+    <div id="verdict" class="verdict"></div>
+  </div>
+
+  <div class="card" id="summaryCard" hidden>
+    <div id="summary"></div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin:0 0 8px"><span class="pill">JSON-отчёт</span><span class="big" id="ts"></span></div>
+    <textarea id="out" readonly placeholder="отчёт появится после «Снять отпечаток»"></textarea>
+  </div>
+
+  <canvas id="cv"></canvas>
+
+<script>
+(function(){
+  "use strict";
+  var V=document.getElementById('v'), SEL=document.getElementById('camsel');
+  var BS=document.getElementById('start'), BSN=document.getElementById('snap'), BC=document.getElementById('copy');
+  var OUT=document.getElementById('out'), VER=document.getElementById('verdict'), TS=document.getElementById('ts');
+  var SUMC=document.getElementById('summaryCard'), SUM=document.getElementById('summary');
+  var CV=document.getElementById('cv'), CTX=CV.getContext('2d',{willReadFrequently:true});
+  var stream=null, report={};
+
+  function esc(s){return String(s).replace(/[&<>]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;'}[c];});}
+  function setV(txt){VER.innerHTML=txt;}
+
+  async function listDevices(){
+    try{
+      var ds=await navigator.mediaDevices.enumerateDevices();
+      SEL.innerHTML='';
+      var cams=ds.filter(function(d){return d.kind==='videoinput';});
+      if(!cams.length){var o=document.createElement('option');o.textContent='— камер не найдено —';SEL.appendChild(o);return ds;}
+      cams.forEach(function(d,i){
+        var o=document.createElement('option');o.value=d.deviceId;
+        o.textContent=(d.label||('Камера '+(i+1)))+(d.deviceId?'':'  (нет метки)');
+        SEL.appendChild(o);
+      });
+      return ds;
+    }catch(e){return [];}
+  }
+
+  async function open(deviceId){
+    if(stream){stream.getTracks().forEach(function(t){t.stop();});stream=null;}
+    var vc = deviceId ? {deviceId:{exact:deviceId}} : {width:{ideal:1280},height:{ideal:720}};
+    stream = await navigator.mediaDevices.getUserMedia({video:vc, audio:true});
+    V.srcObject=stream; try{await V.play();}catch(e){}
+    BSN.disabled=false;
+    setV('<span class="ok">● камера включена</span>');
+  }
+
+  BS.onclick=async function(){
+    setV('запрашиваю доступ…');
+    try{
+      await open(SEL.value||null);
+      var ds=await listDevices();
+      // re-open with the selected device if user had none chosen
+      SEL.onchange=function(){open(SEL.value).catch(function(e){setV('<span class="bad">ошибка: '+esc(e.name||e)+'</span>');});};
+    }catch(e){
+      setV('<span class="bad">доступ не дан: '+esc(e.name||e.message||e)+'</span>');
+    }
+  };
+
+  function trackInfo(t){
+    var o={label:t.label, kind:t.kind, id:t.id, readyState:t.readyState, enabled:t.enabled, muted:t.muted};
+    try{o.settings=t.getSettings?t.getSettings():null;}catch(e){o.settings='ERR '+e;}
+    try{o.capabilities=t.getCapabilities?t.getCapabilities():null;}catch(e){o.capabilities='ERR '+e;}
+    try{o.constraints=t.getConstraints?t.getConstraints():null;}catch(e){o.constraints='ERR '+e;}
+    return o;
+  }
+
+  async function imageCapture(t){
+    var r={supported:(typeof window.ImageCapture!=='undefined')};
+    if(!r.supported) return r;
+    try{
+      var ic=new ImageCapture(t);
+      try{r.photoCapabilities=await ic.getPhotoCapabilities();}catch(e){r.photoCapabilities='ERR '+(e.name||e);}
+      try{var b1=await ic.grabFrame();r.grab={w:b1.width,h:b1.height};}catch(e){r.grab='ERR '+(e.name||e);}
+    }catch(e){r.ctorError=String(e.name||e);}
+    return r;
+  }
+
+  function frameStats(){
+    // draw current video frame, measure brightness + change vs previous (liveness)
+    try{
+      var w=V.videoWidth||0,h=V.videoHeight||0; if(!w){return {ok:false,note:'no video dims'};}
+      CV.width=160; CV.height=Math.round(160*h/w);
+      CTX.drawImage(V,0,0,CV.width,CV.height);
+      var d=CTX.getImageData(0,0,CV.width,CV.height).data, sum=0;
+      for(var i=0;i<d.length;i+=4){sum+=(d[i]+d[i+1]+d[i+2]);}
+      var avg=sum/(d.length/4*3);
+      return {ok:true, w:w, h:h, avgBrightness:Math.round(avg*10)/10};
+    }catch(e){return {ok:false,note:String(e)};}
+  }
+
+  async function livenessDelta(){
+    var a=frameStats(); await new Promise(function(r){setTimeout(r,500);});
+    CTX.drawImage(V,0,0,CV.width,CV.height);
+    var d2=CTX.getImageData(0,0,CV.width,CV.height).data;
+    // compare to a fresh second capture
+    await new Promise(function(r){setTimeout(r,250);});
+    var CV2=document.createElement('canvas');CV2.width=CV.width;CV2.height=CV.height;
+    var c2=CV2.getContext('2d',{willReadFrequently:true});c2.drawImage(V,0,0,CV.width,CV.height);
+    var e2=c2.getImageData(0,0,CV.width,CV.height).data, diff=0;
+    for(var i=0;i<d2.length;i+=4){diff+=Math.abs(d2[i]-e2[i]);}
+    return {first:a, meanPixelDelta:Math.round(diff/(d2.length/4)*100)/100};
+  }
+
+  BSN.onclick=async function(){
+    if(!stream){setV('<span class="bad">сначала разрешите доступ</span>');return;}
+    setV('снимаю отпечаток…');
+    var vt=stream.getVideoTracks()[0];
+    report={
+      when:new Date().toISOString(),
+      page:location.href,
+      ua:navigator.userAgent,
+      platform:(navigator.userAgentData&&navigator.userAgentData.platform)||navigator.platform,
+      secureContext:window.isSecureContext,
+      supportedConstraints:(navigator.mediaDevices.getSupportedConstraints?navigator.mediaDevices.getSupportedConstraints():null),
+      devices:[],
+      videoTrack:vt?trackInfo(vt):null,
+      audioTrack:(stream.getAudioTracks()[0]?trackInfo(stream.getAudioTracks()[0]):null),
+      imageCapture:null,
+      frame:null
+    };
+    try{
+      var ds=await navigator.mediaDevices.enumerateDevices();
+      report.devices=ds.map(function(d){return {kind:d.kind,label:d.label,deviceId:d.deviceId?(d.deviceId.slice(0,12)+'…'):'',groupId:d.groupId?(d.groupId.slice(0,12)+'…'):''};});
+      // key signal: does the video device share a groupId with an audio input? (real integrated cams do)
+      var vg=(report.videoTrack&&report.videoTrack.settings&&report.videoTrack.settings.groupId)||null;
+      var mics=ds.filter(function(d){return d.kind==='audioinput'&&d.groupId;});
+      report.cameraSharesGroupWithMic = !!(vg && mics.some(function(m){return m.groupId===vg;}));
+    }catch(e){report.devices='ERR '+e;}
+    if(vt){report.imageCapture=await imageCapture(vt);}
+    try{report.frame=await livenessDelta();}catch(e){report.frame='ERR '+e;}
+
+    // targeted constraint probes a proctor might run
+    report.probes={};
+    async function probe(name,c){try{var s=await navigator.mediaDevices.getUserMedia(c);s.getTracks().forEach(function(t){t.stop();});report.probes[name]='ok';}catch(e){report.probes[name]=(e.name||String(e));}}
+    await probe('facingUserExact',{video:{facingMode:{exact:'user'}}});
+    await probe('min640x480',{video:{width:{min:640},height:{min:480}}});
+    await probe('fps30',{video:{frameRate:{min:15}}});
+
+    var txt=JSON.stringify(report,null,2);
+    OUT.value=txt; BC.disabled=false; TS.textContent=report.when;
+    renderSummary(report);
+    setV('<span class="ok">● отпечаток снят</span>');
+  };
+
+  function flag(cond, okt, badt){return cond?('<span class="ok">✔ '+okt+'</span>'):('<span class="bad">✘ '+badt+'</span>');}
+  function renderSummary(r){
+    var caps=(r.videoTrack&&r.videoTrack.capabilities)||{};
+    var set=(r.videoTrack&&r.videoTrack.settings)||{};
+    var capKeys=Object.keys(caps||{});
+    var richCaps=capKeys.length>=8; // real UVC webcams expose many image controls
+    var hasFacing=!!(caps.facingMode&&caps.facingMode.length)|| !!set.facingMode;
+    var liveDelta=(r.frame&&r.frame.meanPixelDelta)||0;
+    var bright=(r.frame&&r.frame.first&&r.frame.first.avgBrightness);
+    var html='';
+    html+='<div class="verdict">Что видит проктор:</div>';
+    html+='<div class="kv"><b>Метка устройства:</b> '+esc((r.videoTrack&&r.videoTrack.label)||'(пусто)')+'</div>';
+    html+='<div class="kv">'+flag(!!(r.videoTrack&&r.videoTrack.label),'метка есть','метки нет (сильный признак виртуалки)')+'</div>';
+    html+='<div class="kv"><b>Ключей в capabilities:</b> '+capKeys.length+' — '+esc(capKeys.join(', '))+'</div>';
+    html+='<div class="kv">'+flag(richCaps,'богатый набор контролов (как у реальной UVC-камеры)','бедный набор (признак виртуалки)')+'</div>';
+    html+='<div class="kv">'+flag(hasFacing,'facingMode задан','facingMode отсутствует')+'</div>';
+    html+='<div class="kv">'+flag(r.cameraSharesGroupWithMic,'камера в одной группе с микрофоном (как встроенная)','камера БЕЗ пары-микрофона (признак отдельного/виртуального устройства)')+'</div>';
+    html+='<div class="kv"><b>Разрешение:</b> '+esc((set.width||'?')+'×'+(set.height||'?')+' @ '+(set.frameRate||'?')+'fps')+'</div>';
+    html+='<div class="kv"><b>Кадр:</b> яркость '+esc(bright)+', изменение между кадрами '+esc(liveDelta)+' '+flag(liveDelta>0.3,'кадр живой (меняется)','кадр статичный')+'</div>';
+    var ic=r.imageCapture||{};
+    html+='<div class="kv"><b>ImageCapture.grabFrame:</b> '+esc(ic.grab?JSON.stringify(ic.grab):(ic.supported?'—':'не поддерживается'))+'</div>';
+    html+='<div class="kv"><b>Пробы ограничений:</b> '+esc(JSON.stringify(r.probes))+'</div>';
+    SUM.innerHTML=html; SUMC.hidden=false;
+  }
+
+  BC.onclick=function(){
+    OUT.select();
+    try{navigator.clipboard.writeText(OUT.value).then(function(){BC.textContent='Скопировано ✓';setTimeout(function(){BC.textContent='Скопировать отчёт';},1500);},function(){document.execCommand('copy');});}
+    catch(e){try{document.execCommand('copy');}catch(_){} }
+  };
+})();
+</script>
+</body>
+</html>

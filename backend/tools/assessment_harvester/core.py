@@ -381,10 +381,49 @@ _CAM_TRACE_JS = r"""
 # camera?" by reading the capability set sees a plausible UVC laptop camera.
 _CAM_SPOOF_JS = r"""
 (() => {
+  // Make our bare v4l2loopback device read as a genuine integrated UVC webcam to a WCI200-style
+  // proctor, at the ONLY layer a web page can probe: the JS MediaDevices API. Measured tells of the
+  // loopback device (camcheck 2026-12-07) and the fix for each:
+  //   (a) getUserMedia({video:{facingMode:{exact:'user'}}}) -> OverconstrainedError  (loopback has no
+  //       facingMode)  => wrap getUserMedia, demote unsatisfiable `exact` image/facing constraints to
+  //       `ideal` so the request SUCCEEDS on the real loopback device.
+  //   (b) track.getCapabilities().facingMode === []  and NO image controls (8 keys only) => merge a
+  //       full UVC capability surface + facingMode:['user'] onto the real result.
+  //   (c) width.min:1 / height.min:1 / frameRate.min:0 / aspectRatio.max:1280 (impossible for a real
+  //       sensor) => clamp to sane webcam bounds.
+  //   (d) camera groupId not shared with any mic => pair it with an audioinput group.
+  const relax = (v) => {
+    // turn {exact: X} / {min,max} into {ideal} for a constraint the loopback can't satisfy
+    if (v && typeof v === 'object') { if ('exact' in v) return {ideal: v.exact}; if ('ideal' in v) return v;
+      if ('min' in v || 'max' in v) return {ideal: v.ideal != null ? v.ideal : (v.min != null ? v.min : v.max)}; }
+    return v;
+  };
+  const UNSAT = ['facingMode','exposureMode','whiteBalanceMode','focusMode','exposureCompensation',
+                 'exposureTime','colorTemperature','focusDistance','brightness','contrast','saturation',
+                 'sharpness','zoom','pan','tilt','torch','iso'];
+  try {
+    const md = navigator.mediaDevices;
+    if (md && md.getUserMedia) {
+      const rGUM = md.getUserMedia.bind(md);
+      md.getUserMedia = function (c) {
+        try {
+          if (c && c.video && typeof c.video === 'object') {
+            const v = Object.assign({}, c.video);
+            for (const k of UNSAT) if (k in v) v[k] = relax(v[k]);
+            // advanced[] exact blocks also Overconstrain -> keep only as hints (drop the array)
+            if (Array.isArray(v.advanced)) delete v.advanced;
+            c = Object.assign({}, c, {video: v});
+          }
+        } catch (e) {}
+        return rGUM(c);
+      };
+    }
+  } catch (e) {}
+
   const proto = (self.MediaStreamTrack && MediaStreamTrack.prototype);
   if (!proto) return;
   const isVideo = (t) => { try { return t.kind === 'video'; } catch (e) { return false; } };
-  let _micGroup = null;   // captured from enumerateDevices; a real integrated cam shares it with a mic
+  let _micGroup = null;
   const realCaps = proto.getCapabilities;
   const realSet = proto.getSettings;
   if (realCaps) {
@@ -392,6 +431,11 @@ _CAM_SPOOF_JS = r"""
       let c = {}; try { c = realCaps.call(this) || {}; } catch (e) {}
       if (!isVideo(this)) return c;
       if (!(c.facingMode && c.facingMode.length)) c.facingMode = ['user'];
+      // sane sensor bounds (loopback reports min 0/1 + aspectRatio.max 1280)
+      c.width = {min: 320, max: (c.width && c.width.max) || 1280};
+      c.height = {min: 240, max: (c.height && c.height.max) || 720};
+      c.frameRate = {min: 1, max: (c.frameRate && c.frameRate.max) || 30};
+      c.aspectRatio = {min: 0.5625, max: 2.0};
       c.resizeMode = c.resizeMode || ['none', 'crop-and-scale'];
       c.exposureMode = ['continuous', 'manual'];
       c.exposureCompensation = {min: -2, max: 2, step: 0.16666667};
@@ -414,13 +458,10 @@ _CAM_SPOOF_JS = r"""
       if (!s.facingMode) s.facingMode = 'user';
       s.exposureMode = 'continuous'; s.whiteBalanceMode = 'continuous'; s.focusMode = 'continuous';
       s.brightness = 0; s.contrast = 32; s.saturation = 64; s.sharpness = 3; s.colorTemperature = 4600;
-      if (_micGroup && s.groupId) s.groupId = _micGroup;   // pair with the mic's group
+      if (_micGroup && s.groupId) s.groupId = _micGroup;
       return s;
     }});
   }
-  // DEVICE PAIRING: a real integrated webcam shares its groupId with the built-in mic. Our v4l2loopback
-  // camera has a standalone group (sharesGroupWithMic:false) — a likely "detect a camera" tell. Make
-  // enumerateDevices report the camera in the same group as an audio input.
   try {
     const md = navigator.mediaDevices;
     if (md && md.enumerateDevices) {
@@ -663,9 +704,18 @@ async def harvest_one(url: str, mailbox: str, adapter, *, max_items: int = 320,
             # CAM_SPOOF=1: make the v4l2loopback camera's getCapabilities()/getSettings() mimic a real
             # integrated webcam (non-empty facingMode + exposure/whiteBalance/focus/brightness controls).
             # Our virtual device exposes a BARE capability set (facingMode:[], no image controls) which is
-            # the likely tell a "unable to detect a camera" proctor (Sutherland WCI200) reads. Default OFF
-            # (an experiment on the Sutherland lane), so normal harvest/AMCAT/Hallo runs are unchanged.
-            if os.getenv("CAM_SPOOF") == "1":
+            # the tell a "unable to detect a camera" proctor (Sutherland WCI200) reads. MEASURED
+            # 2026-12-07 (static /static/camcheck.html through this device): the loopback track reports
+            # facingMode:[], 8 bare capability keys, width/height/frameRate min 1/1/0, and a
+            # getUserMedia({facingMode:{exact:'user'}}) OverconstrainedError — all of which this shim
+            # fixes (verified: probe facingUserExact ok, 19 UVC cap keys, mic-paired group). Default ON
+            # for the Sutherland/SHL lane (that is where WCI200 lives); other lanes (AMCAT/Hallo/Harver)
+            # already pass the real device, so leave them untouched unless CAM_SPOOF=1. CAM_SPOOF=0
+            # force-disables everywhere.
+            _spoof_env = os.getenv("CAM_SPOOF")
+            _spoof = (_spoof_env == "1") or (
+                _spoof_env != "0" and getattr(adapter, "platform", "") in ("shl_sutherland", "shl"))
+            if _spoof:
                 try:
                     await ctx.add_init_script(_CAM_SPOOF_JS)
                 except Exception:

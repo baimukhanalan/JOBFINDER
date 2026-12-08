@@ -712,6 +712,12 @@ _CACHE_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "hiring_even
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict | None = None
 
+# Negative-cache TTL: a tracking link that resolved to NO room (``url: None``) is honoured as a
+# confirmed "no room" for this long so a burst of concurrent exports never re-resolves it, then is
+# allowed ONE retry (a transient network failure shouldn't poison a link forever). A resolved room
+# is cached PERMANENTLY (never re-resolved). Legacy entries without a ``ts`` stay permanent hits.
+_NEG_TTL = 6 * 3600.0
+
 
 def _load_cache() -> dict:
     global _CACHE
@@ -800,16 +806,24 @@ def _pick_room(candidates: list[str], mapping: dict) -> str | None:
     return None
 
 
-def _cached_room(cache: dict, u: str) -> tuple[bool, str | None]:
+def _cached_room(cache: dict, u: str, *, now: float | None = None) -> tuple[bool, str | None]:
     """(hit, room) for a tracking link in the resolve cache. A cache hit is honoured ONLY when the
-    stored value is None (a confirmed no-room) or a REAL meeting URL; a stale non-room value (e.g.
-    an older build that cached the Mimecast wrapper itself) is treated as a MISS so it re-resolves
-    — self-healing the cache without a manual wipe."""
+    stored value is a REAL meeting URL (permanent) or None within the negative-cache TTL (a confirmed
+    no-room). A stale non-room value (e.g. an older build that cached the Mimecast wrapper itself) is
+    treated as a MISS so it re-resolves — self-healing the cache without a manual wipe. A None entry
+    whose ``ts`` is older than ``_NEG_TTL`` is also a MISS (retry a possibly-transient failure);
+    legacy None entries that carry no ``ts`` stay permanent hits."""
     if u not in cache:
         return False, None
-    url = (cache.get(u) or {}).get("url")
+    ent = cache.get(u) or {}
+    url = ent.get("url")
     if url is None:
-        return True, None
+        ts = ent.get("ts")
+        if ts is None:
+            return True, None  # legacy entry (no ts) → permanent negative hit
+        if (now if now is not None else time.time()) - ts < _NEG_TTL:
+            return True, None  # fresh negative result → burst-safe, don't re-resolve
+        return False, None     # stale negative result → allow one retry
     if _is_meeting_url(url):
         return True, url
     return False, None
@@ -1083,14 +1097,90 @@ def _candidate_token(mailbox: str) -> str:
     return hashlib.sha1(("hev1:" + (mailbox or "")).encode()).hexdigest()[:20]
 
 
+# Brand tokens → the employer label shown on the public board. Ordered: the FIRST token that
+# appears in the invite's sender/subject wins (the dominant case is Teleperformance). Mirrors the
+# ``_SENDER_RE`` gate. A bare platform domain (talent.icims.com / modernhire / myworkday.com) with
+# no brand token present → no company (never guessed).
+_BRAND_TOKENS: list[tuple[str, str]] = [
+    ("teleperformance", "Teleperformance"),
+    ("ttec", "TTEC"),
+    ("concentrix", "Concentrix"),
+    ("foundever", "Foundever"),
+    ("sutherland", "Sutherland"),
+    ("conduent", "Conduent"),
+    ("alorica", "Alorica"),
+    ("sitel", "Sitel"),
+    ("gainwell", "Gainwell"),
+    ("maximus", "Maximus"),
+    ("sagility", "Sagility"),
+    ("kellyservices", "Kelly Services"),
+    ("mykelly", "Kelly Services"),
+    ("kelly.com", "Kelly Services"),
+]
+
+# role_category (English, 13 buckets from applier/role_category.py) → a neutral RU client-facing
+# label. A category the classifier can't name (Other/unknown) is omitted → no category.
+_CATEGORY_RU: dict[str, str] = {
+    "Sales / GTM": "Продажи",
+    "Customer Support & Success": "Клиентский сервис",
+    "Engineering": "Инженерия",
+    "Data & ML": "Данные и аналитика",
+    "Product": "Продукт",
+    "Design": "Дизайн",
+    "Marketing & Comms": "Маркетинг",
+    "People & Recruiting": "Подбор персонала",
+    "Finance & Accounting": "Финансы",
+    "Operations": "Операции",
+    "Legal & Compliance": "Юридический отдел",
+    "Executive / Leadership": "Руководство",
+}
+
+
+def _event_company(invites: list[dict]) -> str | None:
+    """The employer brand for a group, derived ONLY from the invites' own sender/subject — never
+    invented. Returns the first :data:`_BRAND_TOKENS` label that appears in any invite's
+    ``from_name``/``from_email``/``subject``; None when no brand token is present (a bare iCIMS /
+    Workday tracking domain stays unknown rather than being guessed as Teleperformance)."""
+    hay = " ".join(
+        f"{i.get('from_name') or ''} {i.get('from_email') or ''} {i.get('subject') or ''}"
+        for i in (invites or [])
+    ).lower()
+    for token, label in _BRAND_TOKENS:
+        if token in hay:
+            return label
+    return None
+
+
+def _event_category(role: str | None) -> str | None:
+    """A neutral RU category label for the event's role, via the shared 13-bucket role classifier
+    (``applier/role_category.classify_role``). A bare «Remote CSR» short-hand is customer service;
+    otherwise the classifier decides. None when the role can't be classified (Other/unknown) — a
+    guess is never emitted."""
+    r = role or ""
+    if re.search(r"\bcsr\b", r, re.I):
+        return "Клиентский сервис"
+    try:
+        from backend.applier.role_category import classify_role
+        cat, src = classify_role(r, "")
+    except Exception:
+        return None
+    if not cat or cat == "Other" or src == "unknown":
+        return None
+    return _CATEGORY_RU.get(cat)
+
+
 def export_for_site(*, resolve: bool = True, include_dead: bool = False) -> dict:
     """JSON-safe snapshot of the hiring-event funnel for the wesimplify board.
 
-    Returns ``{generated_ts, events:[{key, meeting_id, join_url, role, schedule,
-    window, status, candidates:[{token, name, state, age, phone, email, has_resume,
-    join_url, tracking_url, differs}]}]}``. `status` ∈ attendable|expired|unverified
-    (from :func:`classify_event` over the group's freshest invite). Best-effort: a
-    broken row is skipped, never raises."""
+    Returns ``{generated_ts, events:[{key, meeting_id, join_url, role, company, category,
+    timezone, salary_year, salary_hour, description, schedule, window, status,
+    candidates:[{token, name, state, age, phone, email, has_resume, join_url,
+    tracking_url, differs}]}]}``. `status` ∈ attendable|expired|unverified (from
+    :func:`classify_event` over the group's freshest invite). The optional ``company`` /
+    ``category`` / ``timezone`` / ``salary_year`` / ``salary_hour`` / ``description`` keys
+    are FACTUAL-ONLY — null whenever the value isn't genuinely known (salary + description
+    are null for these generic group events, which is correct). Best-effort: a broken row is
+    skipped, never raises."""
     out_events: list[dict] = []
     from backend.tools import language_policy as _lp
     try:
@@ -1156,20 +1246,36 @@ def export_for_site(*, resolve: bool = True, include_dead: bool = False) -> dict
         date_text, time_text = g.get("date_text") or "", g.get("time_text") or ""
         wins: list = []
         ended, last_end = False, None
+        tz_name = None
         try:
             all_wins = [w for i in invites for w in (i.get("windows") or [])]
             ended, last_end = windows_ended(all_wins, now)
             wins = upcoming_windows(all_wins, now)
+            # IANA zone the event's hours were actually stated in. ``window_zone`` falls back to
+            # Eastern even when NOTHING parsed, so gate on an invite that genuinely carries a window
+            # — an event with no zoned window stays None (never a guessed zone).
+            tz_name = next((i.get("window_zone") for i in invites if i.get("windows")), None)
             if wins:
-                zone = next((i.get("window_zone") for i in invites if i.get("windows")), None)
-                date_text, time_text = windows_texts(wins, zone or "America/New_York")
+                date_text, time_text = windows_texts(wins, tz_name or "America/New_York")
         except Exception:
             wins = []
+        role = g.get("role") or "Remote CSR"
         out_events.append({
             "key": g.get("key"),
             "meeting_id": gmid,
             "join_url": g.get("join_url") or "",
-            "role": g.get("role") or "Remote CSR",
+            "role": role,
+            # Optional client-facing enrichments for the wesimplify board (rendered defensively).
+            # FACTUAL-ONLY: a value that isn't genuinely known is null — never invented.
+            "company": _event_company(invites),   # employer brand from the invite sender; None if ambiguous
+            "category": _event_category(role),     # neutral RU role bucket; None if unclassified
+            "timezone": tz_name,                   # IANA zone of the event's windows; None if none parsed
+            # These generic group hiring-event invites carry NO genuine per-event salary or job
+            # description, and no single catalog / mass-hiring posting maps to a whole shared Zoom
+            # room — so there is no real source to resolve → null. A "typical" band is NEVER synthesized.
+            "salary_year": None,
+            "salary_hour": None,
+            "description": None,
             "schedule": " · ".join(x for x in (date_text, time_text) if x),
             "date_text": date_text,
             "time_text": time_text,
@@ -1181,6 +1287,63 @@ def export_for_site(*, resolve: bool = True, include_dead: bool = False) -> dict
             "candidates": cands,
         })
     return {"generated_ts": int(now), "events": out_events}
+
+
+# ---- export snapshot cache (single-flight; survives an 80-concurrent-call burst) -------
+# `export_for_site` does a full mail_index scan + per-invite Maildir parse + per-candidate persona
+# load + (cold) Zoom-link resolution — seconds of work and a ThreadPool fan-out. The wesimplify
+# funnel's traffic is BURSTY (a spike right after a social post), so without this guard N concurrent
+# cache-cold requests each did the full job in parallel and wedged the dash's threadpool + the
+# upstream resolver. This caches the WHOLE snapshot for a short TTL and SINGLE-FLIGHTS the recompute:
+# concurrent callers serve the last snapshot immediately (stale-while-revalidate) and only a request
+# with NO snapshot at all blocks — and only ONE of them computes while the rest wait + serve it.
+_EXPORT_CACHE: dict[tuple, dict] = {}
+_EXPORT_CACHE_LOCK = threading.Lock()   # single-flight the compute (NOT the cheap cache read)
+_EXPORT_TTL = 60.0
+
+
+def invalidate_export_cache() -> None:
+    """Drop the export snapshot so the next :func:`export_for_site_cached` recomputes (e.g. after a
+    manual refresh re-resolves the Zoom links)."""
+    _EXPORT_CACHE.clear()
+
+
+def export_for_site_cached(*, resolve: bool = True, include_dead: bool = False,
+                           ttl: float = _EXPORT_TTL) -> dict:
+    """Burst-safe wrapper over :func:`export_for_site`. Returns a snapshot at most ``ttl`` seconds
+    old, recomputing at most ONCE per ``ttl`` regardless of how many requests arrive at once:
+
+      * a FRESH snapshot → returned instantly (no work, no lock);
+      * a STALE snapshot → returned instantly while ONE caller refreshes in the background
+        (the lock is non-blocking here, so a spike never queues on the compute);
+      * NO snapshot yet (cold) → callers block on the lock; the first computes, the rest wake,
+        see the fresh snapshot, and return it (so a cold burst still computes only once).
+
+    Best-effort: a compute failure keeps serving the last snapshot (or an empty payload when cold)."""
+    key = (bool(resolve), bool(include_dead))
+    now = time.time()
+    ent = _EXPORT_CACHE.get(key)
+    if ent and now - ent["at"] < ttl:
+        return ent["data"]
+    # stale (have a snapshot) → serve it now; cold (no snapshot) → block so we return real data.
+    acquired = _EXPORT_CACHE_LOCK.acquire(blocking=ent is None)
+    if not acquired:
+        # someone else is already refreshing and we have a (stale) snapshot → serve it, don't wait.
+        return ent["data"] if ent else {"generated_ts": int(now), "events": []}
+    try:
+        ent = _EXPORT_CACHE.get(key)        # re-check: another thread may have just refreshed
+        if ent and time.time() - ent["at"] < ttl:
+            return ent["data"]
+        try:
+            data = export_for_site(resolve=resolve, include_dead=include_dead)
+        except Exception:
+            if ent:
+                return ent["data"]           # keep last-good on a compute failure
+            return {"generated_ts": int(time.time()), "events": []}
+        _EXPORT_CACHE[key] = {"at": time.time(), "data": data}
+        return data
+    finally:
+        _EXPORT_CACHE_LOCK.release()
 
 
 def resume_pdf_by_token(token: str, **kw) -> tuple[str | None, str, str]:

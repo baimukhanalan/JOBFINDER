@@ -171,7 +171,7 @@ def join_argv(statedir, authkey: str, hostname: str, exit_ip: str) -> list[str]:
     return ["tailscale", f"--socket={sd}/tailscaled.sock", "up",
             f"--authkey={authkey}", f"--hostname={hostname}",
             f"--exit-node={exit_ip}", "--exit-node-allow-lan-access",
-            "--accept-routes=false", "--ssh=false"]
+            "--accept-routes=false", "--ssh=false", "--shields-up"]
 
 
 def _mask_key(argv: list[str]) -> list[str]:
@@ -415,7 +415,7 @@ def _discovery_socket(authkey: str):
         if not sk.exists():
             raise RuntimeError("probe socket never appeared")
         argv = ["tailscale", f"--socket={sk}", "up", f"--authkey={key}",
-                "--hostname=jf-egress-probe", "--accept-routes=false", "--ssh=false"]
+                "--hostname=jf-egress-probe", "--accept-routes=false", "--ssh=false", "--shields-up"]
         r = subprocess.run(argv, capture_output=True, text=True, timeout=_JOIN_TIMEOUT)
         if r.returncode != 0:
             raise RuntimeError(_scrub(r.stderr) or "probe up failed")

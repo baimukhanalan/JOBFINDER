@@ -3428,12 +3428,12 @@ def collect(sources: list[str] | None = None, us_only: bool = True) -> dict:
 
 # ---- reads (for the tab) -------------------------------------------------------
 def _hide_spanish() -> bool:
-    """Whether to hide Spanish-required jobs from the board (reversible operator setting)."""
+    """Whether to hide Spanish / non-Russian-bilingual jobs from the board (owner policy: always)."""
     try:
         from backend.tools import mh_settings
         return mh_settings.hide_spanish()
     except Exception:
-        return False
+        return True
 
 
 def companies(category: str | None = None, limit: int = 100,
@@ -3448,9 +3448,9 @@ def companies(category: str | None = None, limit: int = 100,
     if comp:
         where.append("comp_type=%s")
         args.append(comp)
-    if _hide_spanish():
-        where.append("title NOT ILIKE %s")
-        args.append("%spanish%")
+    if _hide_spanish():  # owner language policy: no Spanish / non-Russian bilingual
+        from backend.tools.language_policy import SQL_DISALLOWED_TITLE
+        where.append(f"NOT {SQL_DISALLOWED_TITLE}")
     w = " AND ".join(where)
     with _cur() as cur:
         cur.execute(f"""
@@ -3483,8 +3483,9 @@ def jobs(company_key: str | None = None, category: str | None = None, limit: int
         where.append("category=%s"); args.append(category)
     if comp:
         where.append("comp_type=%s"); args.append(comp)
-    if _hide_spanish():
-        where.append("title NOT ILIKE %s"); args.append("%spanish%")
+    if _hide_spanish():  # owner language policy: no Spanish / non-Russian bilingual
+        from backend.tools.language_policy import SQL_DISALLOWED_TITLE
+        where.append(f"NOT {SQL_DISALLOWED_TITLE}")
     with _cur() as cur:
         cur.execute(f"SELECT * FROM mass_hiring_jobs WHERE {' AND '.join(where)} "
                     f"ORDER BY posted_at DESC NULLS LAST LIMIT %s", args + [limit])

@@ -167,9 +167,13 @@ def _build_persona(row: dict) -> dict:
         pi["location"] = f"{city}, {state}"
     # a bilingual req -> the persona is DEFINED bilingual so the language screeners answer truthfully
     if _is_bilingual(title):
-        facts["bilingual"] = True
-        facts.setdefault("second_language", "Spanish")
-        facts.setdefault("spanish_level", "Fluent")
+        # Owner policy 2026-12-08: only a Russian-English req makes the persona bilingual — never
+        # Spanish (Spanish/bare-bilingual reqs are dropped from the lane by mh_settings.drop_spanish).
+        from backend.tools import language_policy as _lp
+        if _lp.required_second_language(title) == "Russian":
+            facts["bilingual"] = True
+            facts["second_language"] = "Russian"
+            facts["languages"] = ["English", "Russian"]
 
     try:
         provision_email(prof.get("email", ""), prof.get("full_name", ""))
@@ -436,7 +440,8 @@ def amazon_job_ids() -> list[int]:
         cur = c.cursor()
         cur.execute("SELECT id FROM mass_hiring_jobs WHERE source='amazon' AND active ORDER BY id")
         out = [r[0] for r in cur.fetchall()]
-    return out
+    from backend.tools import mh_settings
+    return mh_settings.drop_spanish(out)
 
 
 def main() -> None:

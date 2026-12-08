@@ -49,6 +49,7 @@ from backend.applier.dropdowns import (
 )
 from backend.applier.filler import fill_form
 from backend.applier.strategies.base import ApplyStrategy
+from backend.tools import language_policy as _lp
 
 logger = logging.getLogger(__name__)
 
@@ -767,7 +768,7 @@ class WorkdayStrategy(ApplyStrategy):
                            and re.search(r"english|spanish", label))
             values = self._screener_answer(label, facts)
             if is_prof and not values:
-                high = True if "english" in label else bool(facts.get("bilingual"))
+                high = _lp.persona_speaks(facts, label)  # owner policy: never Spanish
                 values = (["Native", "Fluent", "Advanced", "Professional"] if high
                           else ["None", "No proficiency", "Basic", "Limited"])
             if _dbg:
@@ -2021,11 +2022,10 @@ class WorkdayStrategy(ApplyStrategy):
         # _screener_text_answer.)
         if re.search(r"other language|fluent in any other|do you speak (any )?other|"
                      r"what other language|additional language|second language", t):
-            return (["Yes", "Spanish", "Fluent"] if facts.get("bilingual")
+            return (["Yes", _lp.persona_second_language(facts), "Fluent"] if _lp.persona_second_language(facts)
                     else ["No", "English only", "None", "N/A", "English"])
         if re.search(r"spanish", t):
-            return (["Fluent", "Native", "Advanced", "Bilingual"] if facts.get("bilingual")
-                    else ["None", "No proficiency", "Basic", "Beginner", "Limited"])
+            return ["None", "No proficiency", "Basic", "Beginner", "Limited"]  # owner policy: never claim Spanish
         if re.search(r"english", t):
             # A US persona is a native English speaker — lead the strongest tier.
             return ["Native", "Native or bilingual", "Fluent", "Advanced", "Professional"]
@@ -2201,10 +2201,10 @@ class WorkdayStrategy(ApplyStrategy):
                      r"name of your router|which router", t):
             return "Netgear"
         # "Are you fluent in any other languages? If so, what languages?" (free text) — English-only
-        # synthetic persona; a bilingual one names Spanish.
+        # synthetic persona; a Russian-English one names Russian (never Spanish).
         if re.search(r"other language|fluent in any other|what (other )?language|do you speak|"
                      r"additional language|second language", t):
-            return "Spanish" if facts.get("bilingual") else "English only"
+            return _lp.persona_second_language(facts) or "English only"
         # "Do you have any restrictions in your hours of availability?" — a REQUIRED free-text
         # <textarea> whose question sits in a <legend> (not a <label>), so every select/checkbox/
         # label-based scan missed it (live dump 2026-09-21). A fully-available synthetic persona.

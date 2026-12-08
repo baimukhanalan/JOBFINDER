@@ -226,7 +226,7 @@ def test_screener_answer_experience_is_multi_option():
 def test_screener_answer_language_and_education():
     A = WorkdayMassHiringStrategy._screener_answer
     assert A("what is your english proficiency?", {})[0] == "Native"
-    assert A("what is your spanish proficiency?", {"bilingual": True})[0] == "Fluent"
+    assert A("what is your spanish proficiency?", {"bilingual": True})[0] in ("None", "No proficiency")  # owner policy 2026-12-08: never claim Spanish, even if "bilingual"
     assert A("what is your spanish proficiency?", {})[0] in ("None", "No proficiency")
     assert A("what is your highest level of education?", {"education_level": "Associate"})[0] == "Associate"
     assert A("highest level of education achieved?", {})[0] == "Bachelor"
@@ -262,8 +262,10 @@ def test_screener_answer_concentrix_job328_screeners():
     assert isp and isp[0] == "Comcast"
     itype = A("what type of internet service do you have?", {})
     assert itype and itype[0] == "Cable"
-    # a bilingual persona (Spanish CSR role) answers the other-languages screener truthfully Yes
-    assert A("are you fluent in any other languages?", {"bilingual": True})[0] == "Yes"
+    # only a Russian-English persona answers the other-languages screener Yes (never Spanish)
+    assert A("are you fluent in any other languages?", {"bilingual": True})[0] == "No"
+    assert A("are you fluent in any other languages?",
+             {"bilingual": True, "languages": ["English", "Russian"]})[:2] == ["Yes", "Russian"]
 
 
 def test_screener_answer_sales_comfort_is_scale_tolerant():
@@ -310,7 +312,9 @@ def test_screener_text_answer_freetext_fields():
     assert T("who is your current internet service provider?") == "Comcast"
     assert T("what type of internet service do you have?") == "Cable"
     assert T("are you fluent in any other languages? if so, what languages?") == "English only"
-    assert T("are you fluent in any other languages?", {"bilingual": True}) == "Spanish"
+    assert T("are you fluent in any other languages?", {"bilingual": True}) == "English only"
+    assert T("are you fluent in any other languages?",
+             {"languages": ["English", "Russian"]}) == "Russian"
     # the required free-text <textarea> (question in a <legend>) — fully-available synthetic persona
     assert "restriction" in T("do you have any restrictions in your hours of availability?").lower()
     # identity/address fields (and unknowns) are left alone — never overwritten with a screener value

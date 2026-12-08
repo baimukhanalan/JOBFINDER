@@ -279,7 +279,8 @@ def randstad_job_ids() -> list[int]:
         for jid, title in cur.fetchall():
             if row_is_staffable(title):
                 out.append(jid)
-    return out
+    from backend.tools import mh_settings
+    return mh_settings.drop_spanish(out)  # owner language policy
 
 
 def main() -> None:

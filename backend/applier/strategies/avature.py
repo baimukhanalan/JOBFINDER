@@ -30,6 +30,7 @@ from backend.applier.dropdowns import (
 )
 from backend.applier.filler import fill_form
 from backend.applier.strategies.base import ApplyStrategy
+from backend.tools import language_policy as _lp
 
 logger = logging.getLogger(__name__)
 
@@ -193,7 +194,7 @@ class AvatureStrategy(ApplyStrategy):
         # Languages-fluent and Skills are REQUIRED select2 autocomplete widgets (the native
         # <select> is hidden with 0 options; options load over AJAX on type). English is always
         # truthful for a US persona; Skills is a light self-report for a CSR role.
-        langs = ["English", "Spanish"] if (facts or {}).get("bilingual") else ["English"]
+        langs = _lp.allowed_languages(facts)  # owner policy: English (+Russian), never Spanish
         try:
             await self._fill_select2(page, "language", langs)
         except Exception:
@@ -558,7 +559,7 @@ class AvatureStrategy(ApplyStrategy):
                 continue
             done = False
             if is_prof and not f.get("s2"):
-                high = True if "english" in label else bool(facts.get("bilingual"))
+                high = _lp.persona_speaks(facts, label)  # owner policy: never Spanish
                 done = await self._pick_proficiency(page, key, high)
             elif not f.get("s2"):
                 for v in values:
@@ -743,9 +744,7 @@ class AvatureStrategy(ApplyStrategy):
                      r"(speak|read|write|translate)\b.{0,30}(and|,|/).{0,30}(read|write|translate|english)|"
                      r"fluent in .+ and english|bilingual in|proficient in .+ and english", t):
             # Answer Yes ONLY if the persona actually has the asked language — never fabricate fluency.
-            langs = [str(l).lower() for l in (facts.get("languages") or [])]
-            if facts.get("bilingual"):
-                langs.append("spanish")
+            langs = [str(l).lower() for l in _lp.allowed_languages(facts)]  # never Spanish
             asked = next((L for L in ("spanish", "vietnamese", "tagalog", "mandarin", "cantonese",
                                       "chinese", "korean", "russian", "farsi", "persian", "arabic",
                                       "french", "portuguese", "hmong", "khmer", "cambodian",
@@ -755,8 +754,7 @@ class AvatureStrategy(ApplyStrategy):
                 return None                    # can't tell which language -> leave for the human
             return ["Yes"] if any(asked in L or L in asked for L in langs) else ["No"]
         if re.search(r"spanish", t):
-            return (["Fluent", "Native", "Advanced", "Bilingual"] if facts.get("bilingual")
-                    else ["None", "No proficiency", "Basic", "Beginner", "Limited"])
+            return ["None", "No proficiency", "Basic", "Beginner", "Limited"]  # owner policy: never claim Spanish
         if re.search(r"english", t):
             # ETALON: a US persona is a native English speaker — lead the strongest tier.
             return ["Native", "Native or bilingual", "Fluent", "Advanced", "Professional"]

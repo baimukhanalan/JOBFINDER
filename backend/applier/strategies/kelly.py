@@ -45,6 +45,7 @@ from backend.applier.dropdowns import (
     fill_required_consent,
 )
 from backend.applier.strategies.base import ApplyStrategy
+from backend.tools import language_policy as _lp
 
 logger = logging.getLogger(__name__)
 
@@ -407,7 +408,7 @@ class KellyStrategy(ApplyStrategy):
                            and re.search(r"english|spanish", label))
             values = self._screener_answer(label, facts)
             if is_prof and not values:
-                high = True if "english" in label else bool(facts.get("bilingual"))
+                high = _lp.persona_speaks(facts, label)  # owner policy: never Spanish
                 values = (["Native", "Fluent", "Advanced", "Professional"] if high
                           else ["None", "No proficiency", "Basic", "Limited"])
             if not values:
@@ -572,8 +573,7 @@ class KellyStrategy(ApplyStrategy):
             return ["Full-time", "Full Time", "Fulltime", "Full", "Any", "No preference"]
         # Language proficiency (shared with the other BPO strategies) -------------------
         if re.search(r"spanish", t):
-            return (["Fluent", "Native", "Advanced", "Bilingual"] if facts.get("bilingual")
-                    else ["None", "No proficiency", "Basic", "Beginner", "Limited"])
+            return ["None", "No proficiency", "Basic", "Beginner", "Limited"]  # owner policy: never claim Spanish
         if re.search(r"english", t):
             return ["Native", "Native or bilingual", "Fluent", "Advanced", "Professional"]
         if re.search(r"highest level of education|education (you have )?achieved|"

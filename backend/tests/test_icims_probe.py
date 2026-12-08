@@ -72,8 +72,15 @@ def test_add_verified_source_roundtrip(tmp_path, monkeypatch):
 # ---- newest-active-row pick / empty no-op --------------------------------------------------------
 
 def test_newest_active_job_pick(monkeypatch):
-    monkeypatch.setattr(ip.mail_db, "conn", lambda: _FakeConn([(16254,)]))
+    monkeypatch.setattr(ip.mail_db, "conn", lambda: _FakeConn([(16254, "Customer Service Rep")]))
     assert ip.newest_active_job("cotiviti") == 16254
+
+
+def test_newest_active_job_skips_spanish(monkeypatch):
+    # owner language policy: a Spanish / bare-bilingual req is never probed
+    monkeypatch.setattr(ip.mail_db, "conn", lambda: _FakeConn(
+        [(9, "Bilingual Spanish Customer Service Rep"), (8, "Bilingual CSR"), (7, "CSR")]))
+    assert ip.newest_active_job("cotiviti") == 7
 
 
 def test_newest_active_job_none_when_no_rows(monkeypatch):

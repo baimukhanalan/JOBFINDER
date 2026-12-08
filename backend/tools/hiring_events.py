@@ -825,6 +825,7 @@ def export_for_site(*, resolve: bool = True, include_dead: bool = False) -> dict
     (from :func:`classify_event` over the group's freshest invite). Best-effort: a
     broken row is skipped, never raises."""
     out_events: list[dict] = []
+    from backend.tools import language_policy as _lp
     try:
         groups = grouped_events(resolve=resolve)
     except Exception:
@@ -841,6 +842,12 @@ def export_for_site(*, resolve: bool = True, include_dead: bool = False) -> dict
             cls = "unverified"
         if cls == "expired" and not include_dead:
             continue
+        # Owner language policy (2026-12-08): a Spanish / Spanish-English bilingual event is never
+        # published to the site (role or any invite subject names Spanish / a bare "bilingual").
+        if _lp.is_spanish_job(g.get("role") or "") or any(
+                _lp.is_spanish_job(i.get("subject") or "") or _lp.is_spanish_job(i.get("role") or "")
+                for i in invites):
+            continue
         cands: list[dict] = []
         for inv in invites:
             mbx = inv.get("mailbox") or ""
@@ -850,6 +857,8 @@ def export_for_site(*, resolve: bool = True, include_dead: bool = False) -> dict
                 persona = load_persona(mbx)
             except Exception:
                 persona = None
+            if _lp.persona_claims_spanish(persona):
+                continue  # owner policy: no Spanish-English bilingual candidate on the site
             prof = (persona or {}).get("profile") if isinstance(persona, dict) else None
             prof = prof or (persona if isinstance(persona, dict) else {}) or {}
             detail = candidate_detail(persona, fallback_name=inv.get("candidate") or "")

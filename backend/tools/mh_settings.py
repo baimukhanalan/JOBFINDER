@@ -1,8 +1,7 @@
 """Persisted operator settings for the Mass Hiring board + on-demand apply engine.
 
-Stored in backend/data/mh_settings.json (gitignored). Reversible toggles only — e.g.
-`hide_spanish` hides the Spanish-required jobs from BOTH the board display and the apply
-engine until Spanish-speaking staff are onboarded (flip it back, nothing is hardcoded)."""
+Stored in backend/data/mh_settings.json (gitignored). `hide_spanish` is now PINNED ON by owner
+policy (2026-12-08): Spanish / Spanish-English bilingual roles are never shown or applied to."""
 from __future__ import annotations
 
 import json
@@ -37,23 +36,36 @@ def set(**kw) -> dict:  # noqa: A003 - deliberate tiny settings API
 
 
 def hide_spanish() -> bool:
-    return bool(get().get("hide_spanish", True))
+    """ALWAYS True (owner policy 2026-12-08: never show or apply to Spanish / Spanish-English
+    bilingual roles — only English or Russian+English). The persisted toggle is ignored."""
+    return True
+
+
+def disallowed_ids(rows) -> set[int]:
+    """PURE: ids of `rows` ({id,title[,description]}) that break the language policy (Spanish,
+    bare-bilingual, or any non-Russian second language). See `language_policy`."""
+    from backend.tools import language_policy
+    # NB: the module defines its own `set()` settings writer — use a comprehension, not set().
+    rows = [dict(r) for r in (rows or [])]
+    return {int(r["id"]) for r in rows
+            if not language_policy.is_allowed_language_job(r.get("title") or "",
+                                                           r.get("description") or "")}
 
 
 def drop_spanish(ids) -> list[int]:
-    """Remove Spanish-required job ids from a lane's apply set when hide_spanish is on.
-    One query, reversible. Called by every mass-hiring lane's job-id selector so the engine
-    honours the same toggle the board display uses."""
+    """Remove every job that breaks the language policy (Spanish / Spanish-English bilingual /
+    bare 'Bilingual …' / any non-Russian second language) from a lane's apply set. UNCONDITIONAL
+    (owner policy 2026-12-08). Called by every mass-hiring lane's job-id selector AND by
+    offer_priority.plan_mh_batch, so no lane can apply to one. Single rule: `language_policy`."""
     ids = [int(i) for i in (ids or [])]
-    if not ids or not hide_spanish():
+    if not ids:
         return ids
     from backend.tools import mail_db
     try:
         with mail_db.conn() as c:
             cur = c.cursor()
-            cur.execute("SELECT id FROM mass_hiring_jobs WHERE id = ANY(%s) AND title ILIKE %s",
-                        (ids, "%spanish%"))
-            sp = {r[0] for r in cur.fetchall()}
+            cur.execute("SELECT id, title FROM mass_hiring_jobs WHERE id = ANY(%s)", (ids,))
+            bad = disallowed_ids({"id": r[0], "title": r[1]} for r in cur.fetchall())
     except Exception:
         return ids
-    return [i for i in ids if i not in sp]
+    return [i for i in ids if i not in bad]

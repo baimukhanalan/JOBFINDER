@@ -1953,7 +1953,11 @@ def catalog_fill_all(gender: str = Form(""), count: str = Form(""),
                                     company=comp, region=reg)
     except Exception as exc:
         return JSONResponse({"started": False, "error": str(exc)[:200]}, status_code=502)
-    all_ids = [j["id"] for j in jobs if j.get("ats") in _BULK_ATS]
+    # Owner language policy (2026-12-08): never a Spanish / Spanish-English bilingual (or any
+    # non-Russian second-language) posting — English-only or Russian+English only.
+    from backend.tools.language_policy import is_allowed_language_job as _lang_ok
+    all_ids = [j["id"] for j in jobs if j.get("ats") in _BULK_ATS
+               and _lang_ok(j.get("title") or "", j.get("description") or "")]
     # Never re-apply a job already confirmed submitted (by ANY persona/run) — "done" used to
     # live only per-persona, so a re-run under a fresh mail-less persona looked new and the
     # same job got applied many times (job 20219 → 10×). Skip the known-done set.

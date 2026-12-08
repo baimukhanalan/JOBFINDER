@@ -990,7 +990,7 @@ class TaleoStrategy(AvatureStrategy):
 
     async def _taleo_languages(self, page: Page, facts: dict) -> bool:
         """TTEC 'Select all languages spoken fluently' MANDATORY checkbox group (on the CA bilingual reqs):
-        check ONLY the languages the persona is DESIGNED to speak (facts.languages, e.g. English/Spanish) —
+        check ONLY the languages the persona is DESIGNED to speak (facts.languages, e.g. English/Russian — never Spanish) —
         NEVER a language it doesn't have (no fabricated fluency; a role needing a language the persona
         lacks is an honest non-fit, not something to fake). Native clicks (trusted, JSF-safe), idempotent."""
         try:

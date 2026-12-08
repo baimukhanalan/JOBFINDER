@@ -55,10 +55,13 @@ def newest_active_job(source: str) -> int | None:
         with mail_db.conn() as c:
             cur = c.cursor()
             cur.execute(
-                "SELECT id FROM mass_hiring_jobs WHERE source=%s AND active "
-                "AND apply_url ILIKE %s ORDER BY id DESC LIMIT 1",
+                "SELECT id, title FROM mass_hiring_jobs WHERE source=%s AND active "
+                "AND apply_url ILIKE %s ORDER BY id DESC",
                 (source, "%icims%"))
-            row = cur.fetchone()
+            rows = cur.fetchall()
+        from backend.tools.language_policy import is_allowed_language_job
+        # owner language policy: never probe a Spanish / non-Russian bilingual req
+        row = next((r for r in rows if is_allowed_language_job(r[1] or "")), None)
         return int(row[0]) if row else None
     except Exception:
         return None

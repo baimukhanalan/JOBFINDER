@@ -74,7 +74,7 @@ _TALEO_SOURCES = ("unitedhealth", "ttec", "kaiser", "percepta")
 
 def taleo_job_ids() -> list[int]:
     """Active Taleo (UnitedHealth + TTEC + Kaiser + Percepta) rows, EXCLUDING licensed-insurance roles
-    AND exotic-bilingual roles we cannot honestly staff (a language other than English/Spanish/Russian —
+    AND exotic-bilingual roles we cannot honestly staff (a language other than English/Russian — Spanish excluded by owner policy 2026-12-08;
     no native speaker, so an honest No screens them out)."""
     from backend.tools.synth_persona import job_is_staffable
     out: list[int] = []

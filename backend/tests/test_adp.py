@@ -200,7 +200,8 @@ def test_screener_english_native_lead():
 
 
 def test_screener_spanish_depends_on_bilingual():
-    assert _s("Spanish proficiency", {"bilingual": True})[0] in ("Fluent", "Native")
+    # owner policy 2026-12-08: never claim Spanish, even for a legacy "bilingual" persona
+    assert _s("Spanish proficiency", {"bilingual": True})[0] in ("None", "No proficiency")
     assert _s("Spanish proficiency", {"bilingual": False})[0] in (
         "None", "No proficiency", "Basic")
 

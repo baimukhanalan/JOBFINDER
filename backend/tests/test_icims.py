@@ -158,7 +158,7 @@ def test_screener_answer_experience_is_multi_option():
 def test_screener_answer_language_and_education():
     A = ICIMSStrategy._screener_answer
     assert A("what is your english proficiency?", {})[0] == "Native"
-    assert A("what is your spanish proficiency?", {"bilingual": True})[0] == "Fluent"
+    assert A("what is your spanish proficiency?", {"bilingual": True})[0] in ("None", "No proficiency")  # owner policy 2026-12-08: never claim Spanish, even if "bilingual"
     assert A("what is your spanish proficiency?", {})[0] in ("None", "No proficiency")
     assert A("what is your highest level of education?", {"education_level": "Associate"})[0] == "Associate"
     assert A("highest level of education achieved?", {})[0] == "Bachelor"

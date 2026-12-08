@@ -166,8 +166,8 @@ def test_screener_answer_language_and_education():
     A = SmartRecruitersStrategy._screener_answer
     # English → native tier (a US persona)
     assert A("what is your english proficiency?", {})[0] == "Native"
-    # Spanish depends on the persona being bilingual (a bilingual role)
-    assert A("what is your spanish proficiency?", {"bilingual": True})[0] == "Fluent"
+    # Spanish is NEVER claimed (owner policy 2026-12-08)
+    assert A("what is your spanish proficiency?", {"bilingual": True})[0] in ("None", "No proficiency")  # owner policy 2026-12-08: never claim Spanish, even if "bilingual"
     assert A("what is your spanish proficiency?", {})[0] in ("None", "No proficiency")
     # education uses the persona's fact when present, else a sane default
     assert A("what is your highest level of education?", {"education_level": "Associate"})[0] == "Associate"

@@ -405,6 +405,19 @@ def plan_mh_batch(ids, *, rounds=1, rows_by_id=None, prefill_root=None, stage_by
     every job gets its `rounds` copies). Returns `mass_hiring_jobs` ids (NOT `mh_` strings)."""
     ids = [int(x) for x in (ids or [])]
     rounds = max(1, int(rounds or 1))
+    # Owner language policy (2026-12-08): NEVER a Spanish / Spanish-English bilingual (or any
+    # non-Russian second-language) job — filtered BEFORE the guarded planner so even its fallback
+    # can't re-admit one.
+    try:
+        from backend.tools import mh_settings
+        if rows_by_id is not None:
+            bad = mh_settings.disallowed_ids(
+                {"id": i, **(rows_by_id.get(i) or {})} for i in ids)
+            ids = [i for i in ids if i not in bad]
+        else:
+            ids = mh_settings.drop_spanish(ids)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("[offer_priority] language filter skipped: %s", exc)
     fallback = ids * rounds
     if not ids:
         return []

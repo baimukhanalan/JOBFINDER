@@ -350,7 +350,9 @@ def oscar_clover_job_ids(source: str | None = None) -> list[int]:
         else:
             cur.execute("SELECT id FROM mass_hiring_jobs WHERE source IN %s AND active ORDER BY id",
                         (_SOURCES,))
-        return [x[0] for x in cur.fetchall()]
+        out = [x[0] for x in cur.fetchall()]
+    from backend.tools import mh_settings
+    return mh_settings.drop_spanish(out)  # owner language policy
 
 
 def main() -> None:

@@ -464,6 +464,51 @@ def _english_yesno_pick(question_text: str, options: list[str],
     return None, False
 
 
+# Spanish / bilingual screener (owner policy 2026-12-08): a synthetic persona NEVER claims Spanish
+# and is never Spanish-English bilingual — only English, or Russian+English when the persona was
+# BUILT Russian-English. "Do you speak Spanish?" -> No; "Are you bilingual?" -> No (unless the
+# persona is Russian-English); a language/proficiency list -> "English only"/"None"/the Russian
+# option. Runs FIRST in both deterministic_choices and the choose_options override so neither the
+# capability->Yes rule nor the LLM can ever claim Spanish. BACKED (truthful for the persona).
+_SPANISH_Q_RE = re.compile(r"(?i)spanish|espa[nñ]ol|biling[uü]|second language|other languages?"
+                           r"|additional languages?|languages? (?:do )?you speak|languages? spoken")
+_NO_LANG_OPT_RE = re.compile(r"(?i)^\s*(?:no\b|none\b|english only|only english|n/?a\b|"
+                             r"not applicable|no proficiency|i do not|i don'?t)")
+
+
+def _spanish_pick(question_text: str, options: list[str], facts: dict) -> int | None:
+    from backend.tools import language_policy as _lp
+    qt = question_text or ""
+    if not _SPANISH_Q_RE.search(qt):
+        return None
+    norm = [(o or "").strip() for o in options]
+    if not norm:
+        return None
+    second = _lp.persona_second_language(facts)  # 'Russian' or ''
+    asks_spanish = bool(re.search(r"(?i)spanish|espa[nñ]ol", qt))
+    # A Russian-English persona answering a generic bilingual/other-language question.
+    if second and not asks_spanish:
+        for i, o in enumerate(norm):
+            if second.lower() in o.lower():
+                return i
+        yes = _yesno_option_index(options, "yes")
+        if yes is not None and re.search(r"(?i)biling|other language|second language|additional", qt):
+            return yes
+    # Otherwise never claim: prefer a clean No / English-only / None option.
+    for i, o in enumerate(norm):
+        if _NO_LANG_OPT_RE.search(o):
+            return i
+    for i, o in enumerate(norm):
+        if re.fullmatch(r"(?i)english", o):
+            return i
+    if asks_spanish:
+        low = [i for i, o in enumerate(norm)
+               if re.search(r"(?i)\b(basic|beginner|limited|elementary|none)\b", o)]
+        if low:
+            return low[0]
+    return None
+
+
 def deterministic_choices(questions: list[dict], facts: dict) -> list[dict]:
     """LLM-FREE option picks for the standard closed screeners, so an application form
     fills to 'only Submit remains' without any model call: eligibility/relocation
@@ -475,7 +520,9 @@ def deterministic_choices(questions: list[dict], facts: dict) -> list[dict]:
     for q in questions:
         qt = q.get("question_text", "")
         opts = q.get("options", []) or []
-        idx = _eligibility_pick(qt, opts, facts)
+        idx = _spanish_pick(qt, opts, facts)  # never claim Spanish (owner policy) -> BACKED
+        if idx is None:
+            idx = _eligibility_pick(qt, opts, facts)
         backed = idx is not None
         if idx is None:
             idx = _referral_pick(qt, opts, facts)
@@ -633,4 +680,9 @@ def choose_options(questions: list[dict], facts: dict, job: dict,
         cap = _capability_pick(q.get("question_text", ""), q.get("options", []))
         if cap is not None:
             results[i] = {"index": cap, "backed": True}
+    # Owner policy 2026-12-08: never claim Spanish — overrides the LLM AND the capability rule.
+    for i, q in enumerate(questions):
+        sp = _spanish_pick(q.get("question_text", ""), q.get("options", []), facts or {})
+        if sp is not None:
+            results[i] = {"index": sp, "backed": True}
     return results

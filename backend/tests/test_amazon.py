@@ -125,7 +125,8 @@ def test_screener_english_native_lead():
 
 
 def test_screener_spanish_depends_on_bilingual():
-    assert _s("Spanish proficiency", {"bilingual": True})[0] in ("Fluent", "Native")
+    # owner policy 2026-12-08: never claim Spanish, even for a legacy "bilingual" persona
+    assert _s("Spanish proficiency", {"bilingual": True})[0] in ("None", "No proficiency")
     assert _s("Spanish proficiency", {"bilingual": False})[0] in (
         "None", "No proficiency", "Basic")
 
@@ -142,8 +143,11 @@ def test_screener_schedule_conflict_is_no_but_behavioral_is_left():
 
 
 def test_screener_bilingual_yesno_before_proficiency():
-    # a bilingual-ROLE yes/no screener answers Yes (persona designed to fit), not a scale
-    assert _s("Are you able to speak, read, and write in Spanish and English?") == ["Yes"]
+    # a bilingual-ROLE yes/no screener is a Yes/No (not a scale): Spanish -> No (owner policy),
+    # Russian -> Yes only for a Russian-English persona
+    assert _s("Are you able to speak, read, and write in Spanish and English?") == ["No"]
+    assert _s("Are you able to speak, read, and write in Russian and English?",
+              {"languages": ["English", "Russian"]}) == ["Yes"]
 
 
 def test_screener_unknown_left_for_human():

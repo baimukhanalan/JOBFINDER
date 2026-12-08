@@ -149,9 +149,9 @@ def _masshiring_positions() -> list[dict]:
     where = ["active", "us_eligible", "last_seen >= %s",
              "apply_url IS NOT NULL", "apply_url <> ''", "title IS NOT NULL", "title <> ''"]
     params: list = [cutoff]
-    if mh_settings.hide_spanish():
-        where.append("title NOT ILIKE %s")
-        params.append("%spanish%")
+    if mh_settings.hide_spanish():  # owner language policy: no Spanish / non-Russian bilingual
+        from backend.tools.language_policy import SQL_DISALLOWED_TITLE
+        where.append(f"NOT {SQL_DISALLOWED_TITLE}")
     sql = ("SELECT id, company, title, category, location_raw, employment_type, "
            "salary_min, salary_max, salary_raw, posted_at "
            "FROM mass_hiring_jobs WHERE " + " AND ".join(where))
@@ -188,7 +188,12 @@ def live_positions() -> list[dict]:
     rows.sort(key=lambda p: (p["posted_at"] or 0), reverse=True)
     seen: set[tuple] = set()
     out: list[dict] = []
+    from backend.tools.language_policy import is_allowed_language_job
     for p in rows:
+        # Owner language policy (2026-12-08): never publish a Spanish / Spanish-English bilingual
+        # (or non-Russian bilingual) position — English-only or Russian+English only.
+        if not is_allowed_language_job(p["title"]):
+            continue
         key = (p["company"].strip().lower(), _norm_title(p["title"]))
         if key in seen:
             continue

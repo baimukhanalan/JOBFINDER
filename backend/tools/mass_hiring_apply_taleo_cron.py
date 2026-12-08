@@ -9,7 +9,7 @@ PARALLEL (`--workers`) — each a fresh headless browser, no shared display.
 
 Doable set (`ttec_job_ids`): source='ttec', active, EXCLUDING (a) licensed-insurance roles (a synthetic
 persona holds no real license) and (b) exotic-bilingual roles requiring a language we cannot honestly
-staff — only English-only and Spanish/Russian-bilingual roles qualify (the Russian-English Bilingual
+staff — only English-only and Russian-English-bilingual roles qualify (owner policy 2026-12-08: never Spanish) (the Russian-English Bilingual
 Healthcare CSR is staffed by an English+Russian persona: a truthful persona-DESIGN attribute, and the
 downstream Russian language test is passed by the team). UnitedHealth (Azure-AD SSO, no self-register)
 is deliberately NOT in this set.
@@ -132,7 +132,7 @@ def taleo_ids(only: str | None = None, exclude: set[str] | None = None) -> list[
 
 def ttec_job_ids() -> list[int]:
     """Active TTEC (Taleo) jobs we can honestly staff — excludes licensed-insurance + exotic-bilingual
-    (a non-English/Spanish/Russian language). UnitedHealth is excluded (SSO)."""
+    (any second language other than Russian — Spanish included, owner policy 2026-12-08). UnitedHealth is excluded (SSO)."""
     from backend.tools.synth_persona import job_is_staffable
     from backend.tools.taleo_recon import _TTEC_LICENSED_IDS, is_licensed
     out: list[int] = []

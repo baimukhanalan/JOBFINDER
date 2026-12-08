@@ -43,6 +43,7 @@ from backend.applier.dropdowns import (
 )
 from backend.applier.filler import fill_form
 from backend.applier.strategies.base import ApplyStrategy
+from backend.tools import language_policy as _lp
 
 logger = logging.getLogger(__name__)
 
@@ -386,7 +387,7 @@ class AmazonStrategy(ApplyStrategy):
                            and re.search(r"english|spanish", label))
             values = self._screener_answer(label, facts)
             if is_prof and not values:
-                high = True if "english" in label else bool(facts.get("bilingual"))
+                high = _lp.persona_speaks(facts, label)  # owner policy: never Spanish
                 values = (["Native", "Fluent", "Advanced", "Professional"] if high
                           else ["None", "No proficiency", "Basic", "Limited"])
             if not values:
@@ -589,10 +590,13 @@ class AmazonStrategy(ApplyStrategy):
         # Must precede the english/spanish proficiency patterns (which return a scale, not Yes/No).
         if re.search(r"able to (speak|read|write|translate|converse)|"
                      r"fluent in .+ and english|bilingual in|proficient in .+ and english", t):
-            return ["Yes"]
+            # Owner policy: Yes ONLY for a language the persona was built with (Russian) — never Spanish.
+            asked = _lp.named_languages(t)
+            if not asked:
+                return None
+            return ["Yes"] if _lp.persona_speaks(facts, t) else ["No"]
         if re.search(r"spanish", t):
-            return (["Fluent", "Native", "Advanced", "Bilingual"] if facts.get("bilingual")
-                    else ["None", "No proficiency", "Basic", "Beginner", "Limited"])
+            return ["None", "No proficiency", "Basic", "Beginner", "Limited"]  # owner policy: never claim Spanish
         if re.search(r"english", t):
             return ["Native", "Native or bilingual", "Fluent", "Advanced", "Professional"]
         if re.search(r"highest level of education|education (you have )?achieved|level of education", t):

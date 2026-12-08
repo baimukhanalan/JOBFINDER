@@ -539,6 +539,16 @@ def resolve_targets(camp: dict, today: str, *, list_jobs=None, submitted=None,
             kept = velocity_guard(cands)
             kept = kept[0] if isinstance(kept, tuple) else kept
         return [int(x) for x in kept][:n]
+    def _lang_ok(row) -> bool:
+        """Owner language policy (2026-12-08): never a Spanish / Spanish-English bilingual (or any
+        non-Russian second-language) posting. Guarded: an unknown row passes."""
+        try:
+            from backend.tools.language_policy import is_allowed_language_job
+            r = row or {}
+            return is_allowed_language_job(r.get("title") or "",
+                                           r.get("description") or r.get("description_text") or "")
+        except Exception:
+            return True
     applied = set(int(x) for x in (camp.get("applied_jobids") or []))
     kind = camp.get("target_kind")
     if kind == "job":
@@ -553,6 +563,9 @@ def resolve_targets(camp: dict, today: str, *, list_jobs=None, submitted=None,
             return []
         # STOP-ON-RESPONSE: if this one posting already reached interview/offer, apply no more.
         if _is_landed(_landed_checker([int(jid)], landed), int(jid)):
+            return []
+        _jr, _have = _jobs_rows([int(jid)], jobs_by_ids)
+        if _have and not _lang_ok(_jr.get(int(jid))):
             return []
         return _capped([int(jid)] * n)
     if kind == "jobs":
@@ -584,6 +597,8 @@ def resolve_targets(camp: dict, today: str, *, list_jobs=None, submitted=None,
             if j not in alive or j in confirmed or j in quarantined:
                 return False
             if _is_landed(_stage_of, j):        # already produced an interview/offer — stop
+                return False
+            if have_rows and not _lang_ok(rows.get(j)):   # owner language policy
                 return False
             # captcha-walled ATS skip: only when we actually know the ATS (have_rows) and no solver
             if not solve and have_rows and (rows.get(j) or {}).get("ats") not in _AUTO_ATS:
@@ -649,6 +664,8 @@ def resolve_targets(camp: dict, today: str, *, list_jobs=None, submitted=None,
         # Only greenhouse/ashby auto-submit end-to-end from the datacenter IP (email-code, not a
         # live captcha); Lever/Workable would be filled but never submitted. Always excluded.
         if (r.get("ats") or "") not in _AUTO_ATS:
+            continue
+        if not _lang_ok(r):              # owner language policy: no Spanish / non-Russian bilingual
             continue
         jid = int(r.get("id") or r.get("jobid") or 0)
         if not jid:

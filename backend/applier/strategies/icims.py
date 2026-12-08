@@ -50,6 +50,7 @@ from backend.applier.dropdowns import (
     fill_required_consent,
 )
 from backend.applier.strategies.base import ApplyStrategy
+from backend.tools import language_policy as _lp
 
 logger = logging.getLogger(__name__)
 
@@ -473,7 +474,7 @@ class ICIMSStrategy(ApplyStrategy):
                            and re.search(r"english|spanish", label))
             values = self._screener_answer(label, facts)
             if is_prof and not values:
-                high = True if "english" in label else bool(facts.get("bilingual"))
+                high = _lp.persona_speaks(facts, label)  # owner policy: never Spanish
                 values = (["Native", "Fluent", "Advanced", "Professional"] if high
                           else ["None", "No proficiency", "Basic", "Limited"])
             if not values:
@@ -895,8 +896,7 @@ class ICIMSStrategy(ApplyStrategy):
             # by _tick_acknowledge and never reaches the select/radio screener paths, so no conflict.
             return ["Yes", "I certify", "I agree", "I acknowledge", "Agree", "Confirm", "True"]
         if re.search(r"spanish", t):
-            return (["Fluent", "Native", "Advanced", "Bilingual"] if facts.get("bilingual")
-                    else ["None", "No proficiency", "Basic", "Beginner", "Limited"])
+            return ["None", "No proficiency", "Basic", "Beginner", "Limited"]  # owner policy: never claim Spanish
         if re.search(r"english", t):
             # A US persona is a native English speaker — lead the strongest tier.
             return ["Native", "Native or bilingual", "Fluent", "Advanced", "Professional"]

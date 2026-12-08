@@ -25,6 +25,7 @@ import re
 from backend.services.tailor.tailor import _llm_complete
 from backend.tools import persona_target as _persona_target
 from backend.tools.catalog_drafts import LATAM_COUNTRIES, derive_email
+from backend.tools import language_policy
 
 # --- resolve the job's country --------------------------------------------------
 # location keyword -> canonical country (first match wins; order matters for overlaps)
@@ -371,37 +372,33 @@ def _job_us_place(job: dict) -> tuple[str, str]:
 
 
 def _job_bilingual(job: dict) -> bool:
-    """True when the role explicitly wants a bilingual (Spanish) speaker — so a synthetic persona
-    can be DEFINED as Spanish-bilingual (a persona attribute, like its name/city; not a claim on a
-    real person). Kept narrow to Spanish, the dominant US-CSR bilingual pairing."""
-    text = f"{job.get('title', '')} {job.get('location', '')}".lower()
-    return "bilingual" in text and ("spanish" in text or "bilingual" in (job.get("title") or "").lower())
+    """True when the role is a bilingual role we may staff — i.e. Russian-English ONLY (owner policy
+    2026-12-08: never Spanish). Kept for back-compat; see `language_policy`."""
+    return _job_required_language(job) in _STAFFABLE_SECOND_LANGS
 
 
-_STAFFABLE_SECOND_LANGS = ("Spanish", "Russian")  # we (or the team) can staff these honestly
-_BILINGUAL_LANG_RE = re.compile(r"\b([A-Za-z]+)-English\s+Bilingual", re.I)
+# Owner policy 2026-12-08: English-only or Russian+English. Spanish is NEVER staffed/claimed.
+_STAFFABLE_SECOND_LANGS = language_policy.ALLOWED_SECOND_LANGS
 
 
 def _job_required_language(job: dict) -> str | None:
     """The specific second language a bilingual role requires, Title-cased ('Russian' from a
-    'Russian-English Bilingual …' title; 'Spanish' for a generic Spanish-bilingual role); else None."""
-    title = job.get("title", "") or ""
-    m = _BILINGUAL_LANG_RE.search(title)
-    if m:
-        return m.group(1).capitalize()
-    text = f"{title} {job.get('location', '')}".lower()
-    if "bilingual" in text and "spanish" in text:
-        return "Spanish"
-    return None
+    'Russian-English Bilingual …' title; 'Spanish' for a Spanish / bare-bilingual role); else None."""
+    job = job or {}
+    return language_policy.required_second_language(
+        f"{job.get('title', '') or ''} {job.get('location', '') or ''}",
+        job.get("description") or job.get("description_text") or "")
 
 
 def job_is_staffable(job: dict) -> bool:
-    """False when a bilingual role requires a language we cannot HONESTLY staff (no native speaker),
-    so the caller SKIPS it rather than fabricating fluency. English-only + Spanish/Russian-bilingual
-    roles are staffable (the persona is DESIGNED bilingual — a persona attribute, never a claim on a
-    real person; a Russian language test downstream is passed by the team)."""
-    lang = _job_required_language(job)
-    return lang is None or lang in _STAFFABLE_SECOND_LANGS
+    """False when a role requires a language we may not staff, so the caller SKIPS it rather than
+    fabricating fluency. Owner policy 2026-12-08: ONLY English-only + Russian-English bilingual roles
+    are staffable — every Spanish / Spanish-English bilingual (incl. a bare "Bilingual …" CSR title)
+    and every other second language is skipped. Single source: `language_policy`."""
+    job = job or {}
+    return language_policy.is_allowed_language_job(
+        f"{job.get('title', '') or ''} {job.get('location', '') or ''}",
+        job.get("description") or job.get("description_text") or "")
 
 
 _CITIES = {
@@ -718,13 +715,17 @@ def _build_candidate(raw: dict, country: str, job: dict,
         yoe = int(raw.get("years_experience"))
     except (TypeError, ValueError):
         yoe = random.randint(5, 10)
-    skills = [s for s in (raw.get("skills") or []) if isinstance(s, str)]
+    # Owner policy 2026-12-08: a persona NEVER claims Spanish / Spanish-English bilingual — drop any
+    # LLM-invented Spanish/bilingual skill (a LatAm-located persona's LLM draft tends to add one).
+    skills = [s for s in (raw.get("skills") or []) if isinstance(s, str)
+              and not language_policy.mentions_spanish_claim(s)]
     exp = []
     for e in (raw.get("experience") or []):
         if isinstance(e, dict):
             exp.append({"company": e.get("company", ""), "title": e.get("title", ""),
                         "dates": e.get("dates", ""), "context": "",
-                        "bullets": [b for b in (e.get("bullets") or []) if isinstance(b, str)]})
+                        "bullets": [b for b in (e.get("bullets") or []) if isinstance(b, str)
+                                    and not language_policy.mentions_spanish_claim(b)]})
     edu = []
     for e in (raw.get("education") or []):
         if isinstance(e, dict):
@@ -750,7 +751,8 @@ def _build_candidate(raw: dict, country: str, job: dict,
         "personal_info": {"name": name, "email": email, "phone": phone, "location": loc,
                           "address": street, "zip_code": zipc},
         "preferred_titles": [job_title], "headline": str(raw.get("headline") or job_title),
-        "summary": str(raw.get("summary") or ""), "experience": exp,
+        "summary": language_policy.scrub_spanish_claims(str(raw.get("summary") or "")),
+        "experience": exp,
         "skills_grouped": {"Skills": skills} if skills else {},
         "certifications": [], "education": edu,
     }
@@ -783,7 +785,7 @@ def _build_candidate(raw: dict, country: str, job: dict,
              "education_level": "Bachelor's" if edu else "", "tools": skills[:10],
              "languages": languages, "bilingual": bilingual,
              "second_language": (req_lang if bilingual else ""),
-             "spanish_level": "Fluent" if (bilingual and req_lang == "Spanish") else ""}
+             "spanish_level": ""}  # owner policy: a persona NEVER claims Spanish
     return {"profile": profile, "facts": facts}
 
 

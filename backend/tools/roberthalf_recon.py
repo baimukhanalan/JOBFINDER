@@ -338,7 +338,9 @@ def job_ids(source: str) -> list[int]:
         cur = c.cursor()
         cur.execute("SELECT id FROM mass_hiring_jobs WHERE source=%s AND active ORDER BY id",
                     (source,))
-        return [r[0] for r in cur.fetchall()]
+        out = [r[0] for r in cur.fetchall()]
+    from backend.tools import mh_settings
+    return mh_settings.drop_spanish(out)  # owner language policy
 
 
 def _row(job_id: int, source: str) -> dict | None:

@@ -480,6 +480,12 @@ US-residential slot in the moment one is available) WITHOUT degrading what works
   regenerated per candidate (reworded scenario, reshuffled responses) and were LLM-solved every time (~280/day). Solved picks
   are stored by response TEXT and replayed when scenario Jaccard >=0.5 and every response maps one-to-one at >=0.6.
   Sumrak `sumrak-smart` Claude tier switched opus-4-8 -> sonnet-5-5 (2026-11-22, `/home/projects/LLM/app/claude_adapter.py`).
+- **Synthetic US address = derived, never LLM/random (2026-12-08, `tools/us_address.py`).** `_postal` used to draw a
+  random 5-digit ZIP («Mesa, Arizona 24506» = a VA ZIP) and the LLM collapsed streets (45/90 hiring-event candidates
+  shared «4182 Maple Ridge Drive»). Now `_build_candidate` derives ZIP from (city,state) via `CITY_ZIPS` (real city ZIP,
+  else a real ZIP in the same state) + a street from a bank, both seeded by the persona email; lanes that relocate a
+  persona must call `us_address.relocate()` (mass_hiring_apply) or set `zip_code` to their in-state ZIP (foundever).
+  Existing personas were NOT rewritten (already sent to employers). Tests: `test_us_address.py`.
 - **`upsert_jobs` drops out-of-range salary** (non-numeric or ≥10M) — a NUMERIC(10,2) overflow used to abort the WHOLE collect.
 - **Maximus `_maximus_params`** sends `conditionalLinkConfig` only when the widget config has it (else HTTP 500 → 0 rows).
 - **Alorica moved to the Bling API** (`POST alorica-api.bling-ai.com/alorica-service/api/req/external/filter`, `workType=Remote`);

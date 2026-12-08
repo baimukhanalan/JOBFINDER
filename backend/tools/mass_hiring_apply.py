@@ -260,8 +260,10 @@ def prepare(row: dict, gender: str | None = None) -> tuple[str, str]:
         from backend.tools.synth_persona import _us_state_full
         city, st_code = place.split(",")[0].strip(), place.split(",")[1].strip()
         prof = cand["profile"]
-        prof["city"] = city
-        prof["state"] = _us_state_full(st_code) or prof.get("state") or ""
+        # relocate() re-derives a ZIP that belongs to the NEW city/state (else the persona kept the
+        # ZIP minted for its pre-relocation city — a cross-state mismatch a recruiter can notice).
+        from backend.tools import us_address
+        us_address.relocate(prof, city, _us_state_full(st_code) or prof.get("state") or "")
         prof["location"] = f"{city}, {st_code}"
         pi = (prof.get("resume") or {}).get("personal_info")
         if isinstance(pi, dict):

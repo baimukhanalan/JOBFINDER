@@ -746,7 +746,15 @@ def _build_candidate(raw: dict, country: str, job: dict,
         pid = f"demo_{slug}{num}"
     loc = f"{city}, {country}"
     phone = str(raw.get("phone") or "").strip() or _fictional_phone()
-    zipc = str(raw.get("zip_code") or raw.get("postal_code") or "").strip() or _postal(country)
+    if country == "United States" and state:
+        # ZIP + street are DERIVED from (city, state), seeded by the persona e-mail — never the LLM
+        # and never a random 5-digit number (that produced «Mesa, Arizona 24506», a Virginia ZIP).
+        from backend.tools import us_address
+        _seed = email or pid or name
+        zipc = us_address.zip_for(city, state, _seed) or _postal(country)
+        street = us_address.street_for(_seed)
+    else:
+        zipc = str(raw.get("zip_code") or raw.get("postal_code") or "").strip() or _postal(country)
     resume = {
         "personal_info": {"name": name, "email": email, "phone": phone, "location": loc,
                           "address": street, "zip_code": zipc},

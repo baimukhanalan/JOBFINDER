@@ -133,6 +133,7 @@ def _build_persona(row: dict) -> dict:
     # place the persona in the job's state (residence screener truthfulness)
     prof["city"] = city
     prof["state"] = state
+    prof["zip_code"] = zc  # the SAME in-state ZIP the form transmits (was the stale pre-relocation one)
     prof["location"] = f"{city}, {state}"
     pi = (prof.get("resume") or {}).get("personal_info")
     if isinstance(pi, dict):

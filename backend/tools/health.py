@@ -1263,6 +1263,38 @@ def assessment_lanes() -> list[dict]:
     return rows
 
 
+def funnel_yield() -> list[dict]:
+    """FUNNEL-OUTPUT monitor (added 2026-12-08): weekly interview-invite yield, the metric that silently
+    collapsed Sep→Nov (504→19→7/wk) with NOTHING watching it. Counts inbound kind='interview' mail over the
+    trailing 7 days vs a baseline (mean of the prior ~7 weekly windows). A fresh DROP relative to recent
+    history pages the owner within a cron tick — the gap the audit found (health tracked pm2 liveness, never
+    funnel throughput). Not owner-muted: a real yield collapse IS owner-actionable. Numbers always shown so
+    a rise (the presolve re-key should lift it) is visible too."""
+    try:
+        from backend.tools import mail_db
+        with mail_db.conn() as c, c.cursor() as cur:
+            cur.execute(
+                "SELECT "
+                " count(*) FILTER (WHERE date_ts > extract(epoch from now()) - 86400*7) AS cur7, "
+                " count(*) FILTER (WHERE date_ts <= extract(epoch from now()) - 86400*7 "
+                "                   AND date_ts > extract(epoch from now()) - 86400*56) AS prior49 "
+                "FROM mail_index WHERE kind='interview' AND outbound=false")
+            cur7, prior49 = cur.fetchone()
+    except Exception as exc:
+        return [_row("Инвайты на собес", "warn", f"не смог посчитать: {str(exc)[:70]}")]
+    cur7 = int(cur7 or 0)
+    base = round((int(prior49 or 0)) / 7.0, 1)  # mean weekly over the prior 7 weeks
+    detail = f"7 дней: {cur7} инвайт(ов) · базовая ~{base}/нед (пред. 7 нед)"
+    hint = ("Выход воронки = входящие письма kind='interview'. Обвал = персоны проходят тесты, но баллами "
+            "не дотягивают до приглашения, либо egress лёг (SHL/Sutherland/Workday). Диагностика: "
+            "/stats воронка + logs/presolve_offer_optimal.log (качество ответов) + health «Ассессменты».")
+    if base >= 10 and cur7 < 0.4 * base:
+        return [_row("Инвайты на собес", "down", f"ОБВАЛ — {detail}", hint)]
+    if base >= 10 and cur7 < 0.65 * base:
+        return [_row("Инвайты на собес", "warn", f"просадка — {detail}", hint)]
+    return [_row("Инвайты на собес", "ok", detail, hint)]
+
+
 _GROUPS = [
     ("pm2", "Сервисы (pm2)", [("pm2", pm2_services)]),
     ("crons", "Кроны", [("crontab", cron_lanes)]),
@@ -1275,6 +1307,7 @@ _GROUPS = [
                                      ("Дисплей :98", display_stack), ("Ко-пилот :8102", copilot),
                                      ("nginx", nginx)]),
     ("assessments", "Ассессменты (авто-проход)", [("Лэйны ассессментов", assessment_lanes)]),
+    ("funnel", "Воронка (выход)", [("Инвайты на собес", funnel_yield)]),
     ("system", "Система", [("Система", system)]),
     ("incidents", "Инциденты и хрупкие места", [("Инциденты", incidents)]),
 ]

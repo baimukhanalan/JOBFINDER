@@ -89,6 +89,23 @@ def _is_join_candidate(url: str) -> bool:
 def is_direct_meeting_link(url: str | None) -> bool:
     """True iff ``url`` is a DIRECT Zoom/Teams/Meet room link (no icims hop to resolve)."""
     return bool(url and _DIRECT_MEETING_RE.match(url))
+
+
+# A Mimecast URL-Protection wrapper (TP routes some icims links through Mimecast TTP). The
+# ``url.*.mimecastprotect.com/s/<token>?domain=…`` / ``/r/<token>`` hops redirect onward; the
+# WRAPPER itself is NEVER a room, and the ``ttpwp`` / ``security-*.mimecastprotect.com`` landing
+# is a reCAPTCHA "scan" INTERSTITIAL (a human-only page) — so a Mimecast/interstitial URL must
+# never be returned as the resolved join link. A removeEmail/unsubscribe destination is likewise
+# never a room. We follow the chain to pull a REAL ``*.zoom.us|teams|meet`` hop out of it when one
+# exists, and discard the rest.
+_MIMECAST_HOST_RE = re.compile(r"\bmimecast(?:protect)?\.com\b", re.I)
+_NONROOM_URL_RE = re.compile(
+    r"(mimecast(?:protect)?\.com|/ttpwp\b|removeEmail|/unsubscribe\b|[?&]unsub)", re.I)
+
+
+def _is_meeting_url(url: str | None) -> bool:
+    """True iff ``url`` is a REAL joinable room (Zoom / MS Teams / Google Meet)."""
+    return bool(url and _DIRECT_MEETING_RE.match(url))
 # an <a href="…">text</a> anchor (DOTALL for multi-line inner text).
 _ANCHOR_RE = re.compile(r"<a\b[^>]*href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", re.I | re.S)
 # the unsubscribe URL follows "please go to:" in the plain footer.
@@ -139,20 +156,24 @@ def extract_role(subject: str, plain: str) -> str:
     return "Remote CSR"
 
 
-def extract_join(plain: str, html: str) -> tuple[str | None, str | None]:
-    """(join_url, unsubscribe_url) — the link that opens the hiring-event room, and the unsubscribe
-    link (so it is never mistaken for the join link).
+def join_candidates(plain: str, html: str) -> tuple[list[str], str | None]:
+    """(ordered_candidate_links, unsubscribe_url) — EVERY join-candidate link in the invite
+    (icims tracking links + DIRECT Zoom/Teams/Meet links), ordered by how unambiguously each is
+    the room, de-duplicated, with the unsubscribe link excluded.
 
-    ``join_url`` is EITHER an icims tracking link (TP-style, resolved to Zoom later) OR a DIRECT
-    Zoom / MS Teams / Google Meet room link (non-TP BPOs embed the real room straight in the body).
+    A single TP invite often carries SEVERAL icims links (a generic "view invitation" link that TP
+    routes through a Mimecast reCAPTCHA interstitial, the real "Join Zoom" link, an unsubscribe
+    link). The resolver tries these in order and keeps the first that leads to a REAL room — so a
+    mail whose first/"Join"-labelled link is a Mimecast dead-end still recovers the Zoom link
+    carried elsewhere in the body.
 
-    Resolution order (prefer the most unambiguous):
+    Priority (same as the single-pick :func:`extract_join` used before):
       1. a DIRECT meeting link in the plain body (it IS the room — no hop);
       2. an inline "Zoom:<icims-url>" in the plain body (TP variant A);
       3. the HTML anchor whose visible text says "Join …" (icims or direct — TP variant B);
-      4. the first non-unsubscribe join-candidate anchor (direct preferred, then icims);
-      5. the first non-unsubscribe icims link anywhere in the plain body.
-    Returns (None, …) if only the unsubscribe link exists."""
+      4. the remaining non-unsubscribe anchors (direct preferred, then icims);
+      5. any remaining non-unsubscribe icims link in the plain body.
+    Returns ([], unsub) if only the unsubscribe link exists."""
     plain = plain or ""
     html = html or ""
     unsub = None
@@ -169,41 +190,44 @@ def extract_join(plain: str, html: str) -> tuple[str | None, str | None]:
                 unsub = href
                 break
 
-    def _ok(u: str | None) -> bool:
-        return bool(u) and u != unsub
+    out: list[str] = []
+
+    def _add(u: str | None) -> None:
+        if u and u != unsub and u not in out:
+            out.append(u)
 
     # 1: a DIRECT meeting link in the plain body (zoom/teams/meet — the room itself, no icims hop)
     for m in _DIRECT_MEETING_RE.finditer(plain):
-        cand = m.group(0).rstrip(".,)\"'")
-        if _ok(cand):
-            return cand, unsub
-
+        _add(m.group(0).rstrip(".,)\"'"))
     # 2: inline plain icims URL right after the Zoom label (TP variant A)
     mi = _ZOOM_INLINE_RE.search(plain)
     if mi:
-        cand = mi.group(1).rstrip(".,)")
-        if _ok(cand):
-            return cand, unsub
-
-    # 3: the HTML "Join …" anchor (icims or direct)
+        _add(mi.group(1).rstrip(".,)"))
+    # 3: the HTML "Join …" anchors (icims or direct)
     for href, txt in anchors:
-        if _ok(href) and re.search(r"\bjoin\b", txt, re.I):
-            return href, unsub
-
-    # 4: first non-unsubscribe candidate anchor — a direct room link wins over a bare icims link
+        if re.search(r"\bjoin\b", txt, re.I):
+            _add(href)
+    # 4: remaining candidate anchors — a direct room link wins over a bare icims link
     for href, _txt in anchors:
-        if _ok(href) and _DIRECT_MEETING_RE.match(href):
-            return href, unsub
+        if _DIRECT_MEETING_RE.match(href):
+            _add(href)
     for href, _txt in anchors:
-        if _ok(href) and _ICIMS_RE.match(href):
-            return href, unsub
-
-    # 5: first non-unsubscribe icims link anywhere in the plain body
+        if _ICIMS_RE.match(href):
+            _add(href)
+    # 5: any remaining icims link anywhere in the plain body
     for m in _ICIMS_RE.finditer(plain):
-        cand = m.group(0).rstrip(".,)")
-        if _ok(cand):
-            return cand, unsub
-    return None, unsub
+        _add(m.group(0).rstrip(".,)"))
+    return out, unsub
+
+
+def extract_join(plain: str, html: str) -> tuple[str | None, str | None]:
+    """(join_url, unsubscribe_url) — the PRIMARY (most-likely) link that opens the hiring-event
+    room, and the unsubscribe link (so it is never mistaken for the join link). Thin wrapper over
+    :func:`join_candidates` (its first candidate). ``join_url`` is EITHER an icims tracking link
+    (TP-style, resolved to Zoom later) OR a DIRECT Zoom/Teams/Meet link; (None, …) when only the
+    unsubscribe link exists."""
+    cands, unsub = join_candidates(plain, html)
+    return (cands[0] if cands else None), unsub
 
 
 def zoom_meeting_id(url: str | None) -> str | None:
@@ -392,33 +416,82 @@ def _save_cache(cache: dict) -> None:
             pass
 
 
-def _resolve_one(tracking_url: str, timeout: float = 12.0) -> str | None:
-    """Follow the icims tracking redirect to the real destination (the Zoom room). One
-    light request (no redirect-follow, no body): the 302 ``Location`` header IS the Zoom
-    URL. Falls back to a redirect-following GET. Best-effort → None on any failure."""
+_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+
+
+def _chain_hops(url: str, timeout: float = 12.0) -> list[str]:
+    """The ordered list of URLs in the redirect chain (every hop + the final), following
+    redirects. Tries httpx first; falls back to curl_cffi with Chrome TLS impersonation when
+    httpx fails/raises/is blocked. ``[]`` on total failure. Best-effort → never raises."""
+    headers = {"User-Agent": _UA}
     try:
         import httpx
-    except Exception:
-        return None
-    headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                             "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
-    try:
-        with httpx.Client(follow_redirects=False, timeout=timeout, headers=headers) as c:
-            r = c.get(tracking_url)
-            loc = r.headers.get("location")
-            if r.is_redirect and loc:
-                return loc
-            if r.status_code < 400 and str(r.url) != tracking_url:
-                return str(r.url)
+        with httpx.Client(follow_redirects=True, timeout=timeout, headers=headers) as c:
+            r = c.get(url)
+            hops = [str(h.url) for h in r.history]
+            hops.append(str(r.url))
+            if hops:
+                return hops
     except Exception:
         pass
-    try:  # some tracking hops need the full follow
-        with httpx.Client(follow_redirects=True, timeout=timeout, headers=headers) as c:
-            r = c.get(tracking_url)
-            final = str(r.url)
-            return final if final and final != tracking_url else None
+    try:  # TLS-fingerprint-walled hops → a real Chrome ClientHello gets through
+        from curl_cffi import requests as _creq
+        r = _creq.get(url, impersonate="chrome", timeout=timeout, allow_redirects=True)
+        hops = [str(getattr(h, "url", "") or "") for h in (getattr(r, "history", None) or [])]
+        hops.append(str(getattr(r, "url", "") or url))
+        return [h for h in hops if h]
     except Exception:
+        return []
+
+
+def _meeting_in_chain(hops: list[str]) -> str | None:
+    """The first REAL ``*.zoom.us|teams|meet`` room URL anywhere in a redirect chain, else None.
+    Mimecast/interstitial/unsubscribe hops are skipped — only a joinable room is returned."""
+    for h in hops:
+        if h and _DIRECT_MEETING_RE.match(h):
+            return _DIRECT_MEETING_RE.match(h).group(0).rstrip(".,)\"'")
+    return None
+
+
+def _resolve_one(tracking_url: str, timeout: float = 12.0) -> str | None:
+    """Resolve one tracking/wrapper link to the REAL hiring-event room, or None.
+
+    Follows the FULL redirect chain (icims → possibly Mimecast URL-Protection hops → …) and
+    returns the first ``*.zoom.us|teams|meet`` room found at ANY hop. A chain that dead-ends on a
+    Mimecast reCAPTCHA "scan" interstitial (``ttpwp``) or an unsubscribe/removeEmail page carries
+    NO room → None (the Mimecast/interstitial URL is NEVER returned as a join link). Best-effort →
+    None on any failure."""
+    if not tracking_url:
         return None
+    if _DIRECT_MEETING_RE.match(tracking_url):
+        return tracking_url
+    return _meeting_in_chain(_chain_hops(tracking_url, timeout))
+
+
+def _pick_room(candidates: list[str], mapping: dict) -> str | None:
+    """The resolved room for the FIRST candidate link that reached one (per ``mapping`` =
+    {link: resolved_room|None}); None when no candidate reached a real room. Pure."""
+    for cand in candidates or []:
+        r = mapping.get(cand)
+        if _is_meeting_url(r):
+            return r
+    return None
+
+
+def _cached_room(cache: dict, u: str) -> tuple[bool, str | None]:
+    """(hit, room) for a tracking link in the resolve cache. A cache hit is honoured ONLY when the
+    stored value is None (a confirmed no-room) or a REAL meeting URL; a stale non-room value (e.g.
+    an older build that cached the Mimecast wrapper itself) is treated as a MISS so it re-resolves
+    — self-healing the cache without a manual wipe."""
+    if u not in cache:
+        return False, None
+    url = (cache.get(u) or {}).get("url")
+    if url is None:
+        return True, None
+    if _is_meeting_url(url):
+        return True, url
+    return False, None
 
 
 def resolve_join_url(tracking_url: str | None, *, use_cache: bool = True,
@@ -429,8 +502,10 @@ def resolve_join_url(tracking_url: str | None, *, use_cache: bool = True,
     if not tracking_url:
         return None
     cache = _load_cache()
-    if use_cache and tracking_url in cache:
-        return (cache.get(tracking_url) or {}).get("url")
+    if use_cache:
+        hit, room = _cached_room(cache, tracking_url)
+        if hit:
+            return room
     resolved = _resolve_one(tracking_url)
     if write:
         with _CACHE_LOCK:
@@ -448,8 +523,9 @@ def resolve_many(tracking_urls: list[str], *, workers: int = 8) -> dict[str, str
     out: dict[str, str | None] = {}
     misses: list[str] = []
     for u in urls:
-        if u in cache:
-            out[u] = (cache.get(u) or {}).get("url")
+        hit, room = _cached_room(cache, u)
+        if hit:
+            out[u] = room
         else:
             misses.append(u)
     if misses:
@@ -503,7 +579,8 @@ def _parse_invite(row: dict) -> dict | None:
             pass
     date_text, time_text = extract_schedule(plain)
     role = extract_role(subject, plain)
-    tracking_url, _unsub = extract_join(plain, html)
+    candidates, _unsub = join_candidates(plain, html)
+    tracking_url = candidates[0] if candidates else None
     invite_ts = int(row.get("date_ts") or 0)
     # Booking DEADLINE for THIS candidate — the SAME logic as the «Собес» surface: an explicit
     # «within N days» / «by <date>» window is a real countdown, else an ESTIMATE from invite +
@@ -539,6 +616,7 @@ def _parse_invite(row: dict) -> dict | None:
         "time_text": time_text,
         "role": role,
         "tracking_url": tracking_url,
+        "join_candidates": candidates,
         "deadline_ts": deadline_ts,
         "deadline_days": deadline_days,
         "deadline_estimated": deadline_estimated,
@@ -553,11 +631,26 @@ def events(*, resolve: bool = True) -> list[dict]:
     tracking link as ``join_url`` when resolution fails (it still opens Zoom on click)."""
     invites = [inv for inv in (_parse_invite(r) for r in _event_rows()) if inv]
     # Only icims tracking links need a network hop; a DIRECT Zoom/Teams/Meet link is already the room.
+    mapping: dict[str, str | None] = {}
     if resolve:
-        mapping = resolve_many([inv["tracking_url"] for inv in invites
-                                if inv["tracking_url"] and not is_direct_meeting_link(inv["tracking_url"])])
-    else:
-        mapping = {}
+        # PASS 1 — each invite's PRIMARY link only (the common TP case resolves here, cache-first,
+        # so the already-resolved rooms cost no extra network and stay byte-identical).
+        primaries = [inv["tracking_url"] for inv in invites
+                     if inv.get("tracking_url") and not is_direct_meeting_link(inv["tracking_url"])]
+        mapping = resolve_many(primaries)
+        # PASS 2 — ONLY invites whose primary didn't reach a room try their remaining candidate
+        # links (a TP invite's first/"Join" link is often a Mimecast reCAPTCHA dead-end while the
+        # real Zoom link sits in another icims link in the body).
+        extra: list[str] = []
+        for inv in invites:
+            tu = inv.get("tracking_url")
+            if not tu or is_direct_meeting_link(tu) or _is_meeting_url(mapping.get(tu)):
+                continue
+            for cand in (inv.get("join_candidates") or []):
+                if cand != tu and cand not in mapping and cand not in extra:
+                    extra.append(cand)
+        if extra:
+            mapping.update(resolve_many(extra))
     for inv in invites:
         tu = inv.get("tracking_url")
         if is_direct_meeting_link(tu):
@@ -565,11 +658,17 @@ def events(*, resolve: bool = True) -> list[dict]:
             inv["join_url"] = tu
             inv["meeting_id"] = zoom_meeting_id(tu)   # None for Teams/Meet (grouped by join_url)
             inv["resolved"] = True
+            continue
+        # the resolved room of the first candidate that reached one (never a Mimecast/unsub URL)
+        room = _pick_room(inv.get("join_candidates") or ([tu] if tu else []), mapping)
+        if room:
+            inv["join_url"] = room
+            inv["meeting_id"] = zoom_meeting_id(room)  # None for Teams/Meet (grouped by join_url)
+            inv["resolved"] = True
         else:
-            resolved = mapping.get(tu) if tu else None
-            inv["join_url"] = resolved or tu
-            inv["meeting_id"] = zoom_meeting_id(resolved)
-            inv["resolved"] = bool(resolved)
+            inv["join_url"] = tu
+            inv["meeting_id"] = None
+            inv["resolved"] = False
     return invites
 
 
@@ -635,6 +734,114 @@ def candidate_join(inv: dict, *, group_meeting_id: str | None = None) -> dict:
     }
 
 
+# ---- site export (wesimplify «direct connect to mass hirings») -------------------
+# The wesimplify funnel lets a REAL person attend a live hiring-event Zoom room AS a
+# synthetic persona (hired on the spot — no test). `export_for_site` returns the same
+# data the admin «События найма» surface shows, JSON-safe, for the gated board on
+# wesimplify: each event (live Zoom room) + the personas assignable to it, each carrying
+# the name/state/age/phone the attendee presents and a `resume_token` the board turns
+# into a résumé-download link. PII (résumé + phone) — so this is served ONLY behind the
+# registration + subscription + briefing gate, NEVER as a public static file.
+
+def _candidate_token(mailbox: str) -> str:
+    """Opaque, stable, non-reversible handle for a persona mailbox (so the résumé URL
+    never leaks the raw @takhet.com address). Keyed on the mailbox only."""
+    import hashlib
+    return hashlib.sha1(("hev1:" + (mailbox or "")).encode()).hexdigest()[:20]
+
+
+def export_for_site(*, resolve: bool = True, include_dead: bool = False) -> dict:
+    """JSON-safe snapshot of the hiring-event funnel for the wesimplify board.
+
+    Returns ``{generated_ts, events:[{key, meeting_id, join_url, role, schedule,
+    window, status, candidates:[{token, name, state, age, phone, has_resume,
+    join_url, tracking_url, differs}]}]}``. `status` ∈ attendable|expired|unverified
+    (from :func:`classify_event` over the group's freshest invite). Best-effort: a
+    broken row is skipped, never raises."""
+    out_events: list[dict] = []
+    try:
+        groups = grouped_events(resolve=resolve)
+    except Exception:
+        groups = []
+    now = time.time()
+    for g in groups:
+        invites = g.get("invites") or []
+        gmid = g.get("meeting_id")
+        # group status from its freshest invite (same logic as the admin surface)
+        try:
+            rep = max(invites, key=lambda i: i.get("date_ts") or 0) if invites else {}
+            cls = classify_event(rep, now) if rep else "unverified"
+        except Exception:
+            cls = "unverified"
+        if cls == "expired" and not include_dead:
+            continue
+        cands: list[dict] = []
+        for inv in invites:
+            mbx = inv.get("mailbox") or ""
+            if not mbx:
+                continue
+            try:
+                persona = load_persona(mbx)
+            except Exception:
+                persona = None
+            prof = (persona or {}).get("profile") if isinstance(persona, dict) else None
+            prof = prof or (persona if isinstance(persona, dict) else {}) or {}
+            detail = candidate_detail(persona, fallback_name=inv.get("candidate") or "")
+            cj = candidate_join(inv, group_meeting_id=gmid)
+            try:
+                has_resume = bool(resume_pdf_path(mbx)) or _resume_worthy(
+                    (prof.get("resume") if isinstance(prof, dict) else None))
+            except Exception:
+                has_resume = False
+            cands.append({
+                "token": _candidate_token(mbx),
+                "name": detail.get("full_name") or detail.get("name") or "",
+                "state": detail.get("state") or (prof.get("state") if isinstance(prof, dict) else "") or "",
+                "age": detail.get("age"),
+                "phone": (prof.get("phone") if isinstance(prof, dict) else "") or "",
+                "has_resume": has_resume,
+                "join_url": cj.get("join_url") or "",
+                "tracking_url": cj.get("tracking_url") or "",
+                "differs": cj.get("differs") or False,
+            })
+        if not cands:
+            continue
+        out_events.append({
+            "key": g.get("key"),
+            "meeting_id": gmid,
+            "join_url": g.get("join_url") or "",
+            "role": g.get("role") or "Remote CSR",
+            "schedule": " · ".join(x for x in (g.get("date_text"), g.get("time_text")) if x),
+            "date_text": g.get("date_text") or "",
+            "time_text": g.get("time_text") or "",
+            "status": cls,
+            "latest_ts": g.get("latest_ts") or 0,
+            "candidates": cands,
+        })
+    return {"generated_ts": int(now), "events": out_events}
+
+
+def resume_pdf_by_token(token: str, **kw) -> tuple[str | None, str, str]:
+    """Reverse a `_candidate_token` to its persona's résumé PDF path. Returns
+    ``(path_or_None, download_filename, mailbox)``. Scans the live events' mailboxes
+    only (bounded — the funnel is small), so an arbitrary token resolves nothing."""
+    try:
+        for g in grouped_events(resolve=False):
+            for inv in g.get("invites") or []:
+                mbx = inv.get("mailbox") or ""
+                if mbx and _candidate_token(mbx) == token:
+                    persona = None
+                    try:
+                        persona = load_persona(mbx)
+                    except Exception:
+                        pass
+                    return (resume_pdf_path(mbx, **kw),
+                            resume_filename(mbx, persona), mbx)
+    except Exception:
+        pass
+    return (None, "resume.pdf", "")
+
+
 # ---- OFFICIAL verification + urgency classification ------------------------------
 # The «События найма» surface must show, VERIFIED (not guessed): which rooms/candidates are
 # still ATTENDABLE («можно зайти») vs UNRECOVERABLE («истёкшие — не вернуть»). Verification is
@@ -667,13 +874,18 @@ def _resolve_status(tracking_url: str, timeout: float = 12.0) -> str:
     try:
         with httpx.Client(follow_redirects=True, timeout=timeout, headers=headers) as c:
             r = c.get(tracking_url)
+            hops = [str(h.url) for h in r.history] + [str(r.url)]
             final = str(r.url) or ""
-            if _ZOOM_HOST_RE.search(final):
+            # a REAL room anywhere in the chain (Zoom/Teams/Meet) → attendable, even if a later
+            # hop lands on a Mimecast interstitial.
+            if _meeting_in_chain(hops) or _ZOOM_HOST_RE.search(final):
                 return "zoom"
             if r.status_code in (404, 410):
                 return "gone"
             if _GONE_URL_RE.search(final):
                 return "gone"
+            # a Mimecast TTP interstitial / unsub page is NOT a dead room — it just can't be
+            # auto-verified from the server → UNVERIFIED (kept, with «проверить вручную»).
             return "other"
     except Exception:
         return "error"

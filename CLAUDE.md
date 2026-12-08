@@ -425,6 +425,7 @@ US-residential slot in the moment one is available) WITHOUT degrading what works
 
 ## Gotchas
 
+- **ts-egress nodes must stay `--shields-up`.** A userspace `tailscaled` serves tailnet connections from loopback, so without shields any tailnet peer reaches the whole server `127.0.0.1` (MySQL, SMTP relay via mynetworks, Webmin). `join_argv`/probe pass `--shields-up`; outbound SOCKS/`tailscale nc` are unaffected. Check: `tailscale --socket=<sock> debug prefs` -> `ShieldsUp: true`.
 **Mass-hiring funnel recovery (2026-11-17)**
 - **Experis «Application Next Steps» = a one-click EMAIL survey that moves the application forward (2026-11-18,
   `tools/experis_survey.py`, cron `40 */4`).** After a Manpower/Experis guest apply, `jobs@experis.com` asks «What work
@@ -1939,6 +1940,26 @@ touch the classifier and does NOT write `iv_interviews` (pool stays clean).
   attendable with no network hop — Teams/Meet have no Zoom `meeting_id` so they group by `join_url`). Pure read-side; classifier
   + apply lanes untouched. `pm2 restart jobfinder-alan-dash` to surface (read-only, no indexer restart). Tests:
   `test_hiring_events.py::test_is_hiring_event_kelly_sender`/`test_extract_join_direct_*`/`test_is_direct_meeting_link`.
+- **Mimecast-wrapped + multi-candidate resolution (2026-12-08).** TP now routes SOME invites through **Mimecast URL-Protection**:
+  the invite's first/"Join"-labelled icims link redirects icims → `url.*.mimecastprotect.com/s|/r` → a Mimecast **TTP reCAPTCHA
+  "scan" interstitial** (`security-*.mimecastprotect.com/ttpwp`, an Angular SPA — human-only, NO server-extractable destination),
+  so the old resolver cached the Mimecast wrapper as the `join_url` → those invites sat `unverified` with a non-room link. BUT
+  the SAME body carries a SECOND icims link that redirects straight to the real `teleperformance.zoom.us/j/<id>` room. Fix:
+  (1) `extract_join` is now a thin wrapper over **`join_candidates(plain, html)`** = ALL join-candidate links ordered by the same
+  priority (direct-plain → inline Zoom → "Join" anchor → other anchors → plain icims), de-duped, unsub excluded — `extract_join`
+  still returns candidate[0] (the existing tests are byte-identical). (2) **`_resolve_one`** follows the FULL redirect chain
+  (**`_chain_hops`**: httpx → curl_cffi Chrome-impersonation fallback) and returns the first REAL `*.zoom.us|teams|meet` room at
+  ANY hop via **`_meeting_in_chain`**; a chain dead-ending on a Mimecast/`ttpwp`/unsubscribe page → None (a Mimecast/interstitial
+  URL is NEVER returned as a join link). (3) `events()` resolves TWO passes: pass-1 each invite's PRIMARY link (cache-first, so the
+  already-resolved TP rooms cost no extra network + stay byte-identical), pass-2 ONLY the invites whose primary didn't reach a
+  room try their remaining `join_candidates`, and **`_pick_room`** takes the first candidate that reached a real room. (4) The
+  resolve cache self-heals: **`_cached_room`** treats a stale non-room cached value (an older build's cached Mimecast wrapper) as
+  a MISS so it re-resolves (a real room / explicit None stay hits). **Direct Teams/Meet** rooms are marked attendable offline by
+  `verify_events` (no Zoom meeting_id → grouped by `join_url`). LIVE 2026-12-08 (site export): 2 candidates (Bella Stokes /
+  Victoria Norris, Mimecast-wrapped) moved unverified→attendable (new room `91708546317`); the remaining 4 unverified are TTEC
+  «…Has Been Cancelled» invites that carry NO link at all (genuinely unresolvable — left unverified, never fabricated). `pm2
+  restart jobfinder-alan-dash` to surface (read-only). Tests: `test_hiring_events.py::test_resolve_one_follows_mimecast_chain_*`/
+  `test_pick_room_*`/`test_cached_room_*`/`test_join_candidates_surfaces_secondary_*`/`test_verify_events_offline_marks_direct_*`.
 - Route `routes_hiring_events.py` (`GET /hiring-events` page + `POST /hiring-events/refresh` + `GET /hiring-events/resume?mbx=`),
   guarded-included in `dashboard_app` like the other interview routers; admin-gated (not on the dash_auth allowlist). Nav entry key `hiring`.
 - **Per-candidate résumé + detail (2026-09-20).** Each persona ROW on the card carries a **«Скачать резюме»** button and an

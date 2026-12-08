@@ -184,6 +184,116 @@ def test_extract_join_direct_link_preferred_over_bare_icims_but_never_unsub():
     assert join != unsub
 
 
+# ---- Mimecast-wrapped resolution + multi-candidate pick (network-free) ------------
+# TP routes some icims links through a Mimecast URL-Protection wrapper: the "Join" link
+# dead-ends on a Mimecast reCAPTCHA interstitial, while the REAL Zoom link is a DIFFERENT
+# icims link in the same body. We monkeypatch the redirect-chain fetcher so these are pure.
+
+def test_resolve_one_follows_mimecast_chain_to_zoom(monkeypatch):
+    # an icims link whose chain goes icims -> mimecast -> zoom resolves to the room
+    chain = ["https://tracking.icims.com/f/a/REAL~~/x/t",
+             "https://url.de.m.mimecastprotect.com/s/abc?domain=tracking.icims.com",
+             "https://teleperformance.zoom.us/j/91708546317"]
+    monkeypatch.setattr(he, "_chain_hops", lambda u, timeout=12.0: chain)
+    assert he._resolve_one(chain[0]) == "https://teleperformance.zoom.us/j/91708546317"
+
+
+def test_resolve_one_mimecast_interstitial_dead_end_returns_none(monkeypatch):
+    # a chain that dead-ends on the Mimecast TTP reCAPTCHA portal carries NO room → None,
+    # and the Mimecast/interstitial URL is NEVER returned as a join link
+    chain = ["https://tracking.icims.com/f/a/GEN~~/x/t",
+             "https://url.de.m.mimecastprotect.com/s/d93g?domain=tracking.icims.com",
+             "https://url.de.m.mimecastprotect.com/r/MfcO",
+             "https://security-de.m.mimecastprotect.com/ttpwp?tkn=3.abc"]
+    monkeypatch.setattr(he, "_chain_hops", lambda u, timeout=12.0: chain)
+    assert he._resolve_one(chain[0]) is None
+
+
+def test_resolve_one_chain_failure_returns_none(monkeypatch):
+    monkeypatch.setattr(he, "_chain_hops", lambda u, timeout=12.0: [])
+    assert he._resolve_one("https://tracking.icims.com/f/a/X~~/y/z") is None
+
+
+def test_resolve_one_direct_room_is_returned_verbatim():
+    # no network for an already-direct room link
+    assert he._resolve_one("https://ttec.zoom.us/j/8812345678") == \
+        "https://ttec.zoom.us/j/8812345678"
+
+
+def test_meeting_in_chain_picks_first_real_room_skipping_wrappers():
+    hops = ["https://tracking.icims.com/f/a/A~~/x/t",
+            "https://url.de.m.mimecastprotect.com/s/abc?domain=tracking.icims.com",
+            "https://teams.microsoft.com/l/meetup-join/19%3ameeting_x%40thread.v2/0",
+            "https://security-de.m.mimecastprotect.com/ttpwp?tkn=3.z"]
+    assert he._meeting_in_chain(hops) == \
+        "https://teams.microsoft.com/l/meetup-join/19%3ameeting_x%40thread.v2/0"
+    # a chain with no room at all → None
+    assert he._meeting_in_chain(["https://example.com/x",
+                                 "https://security-de.m.mimecastprotect.com/ttpwp?tkn=3.z"]) is None
+
+
+def test_pick_room_prefers_first_candidate_that_reached_a_room():
+    # the first ("Join") candidate dead-ended (mapped None); the second resolved to a Zoom room
+    gen = "https://tracking.icims.com/f/a/GEN~~/x/t"     # the Mimecast dead-end "Join" link
+    real = "https://tracking.icims.com/f/a/REAL~~/x/t"   # the actual Zoom link elsewhere in body
+    unsub = "https://tracking.icims.com/f/a/UNSUB~~/x/t"
+    mapping = {gen: None, real: "https://teleperformance.zoom.us/j/91708546317", unsub: None}
+    assert he._pick_room([gen, real, unsub], mapping) == \
+        "https://teleperformance.zoom.us/j/91708546317"
+    # no candidate reached a room → None (stays unverified, never a Mimecast URL)
+    assert he._pick_room([gen, unsub], mapping) is None
+    assert he._pick_room([], mapping) is None
+
+
+def test_pick_room_never_returns_a_non_meeting_resolved_value():
+    # even if the cache/mapping somehow holds a Mimecast URL, it is not a room → never picked
+    bad = "https://tracking.icims.com/f/a/B~~/x/t"
+    mapping = {bad: "https://url.de.m.mimecastprotect.com/s/x?domain=tracking.icims.com"}
+    assert he._pick_room([bad], mapping) is None
+
+
+def test_cached_room_treats_stale_mimecast_entry_as_a_miss():
+    # a stale non-room cached value (older build cached the Mimecast wrapper) → MISS (re-resolve);
+    # a real room / an explicit None stay HITS so a known result isn't re-fetched.
+    cache = {
+        "stale": {"url": "https://url.de.m.mimecastprotect.com/s/x?domain=tracking.icims.com"},
+        "room": {"url": "https://teleperformance.zoom.us/j/91708546317"},
+        "none": {"url": None},
+    }
+    assert he._cached_room(cache, "stale") == (False, None)
+    assert he._cached_room(cache, "room") == (True, "https://teleperformance.zoom.us/j/91708546317")
+    assert he._cached_room(cache, "none") == (True, None)
+    assert he._cached_room(cache, "absent") == (False, None)
+
+
+def test_join_candidates_surfaces_secondary_icims_link_in_body():
+    # the "Join" anchor (a Mimecast dead-end) is first, but the real Zoom icims link also present
+    # in the plain body is surfaced as a later candidate — so resolution can recover it.
+    gen = "https://tracking.icims.com/f/a/GEN~~/AAIB5hA~/jointok"
+    real = "https://tracking.icims.com/f/a/REAL~~/AAIB5hA~/zoomtok"
+    plain = (f"Virtual Hiring Event\nTime: 10 AM ET\n{real}\n"
+             f"please go to:\nhttps://tracking.icims.com/f/a/UNSUB~~/AAIB5hA~/t")
+    html = (f'<html><body><p><a href="{gen}">Join the Hiring Event</a></p>'
+            f'<p><a href="https://tracking.icims.com/f/a/UNSUB~~/AAIB5hA~/t">unsubscribe</a></p>'
+            f'</body></html>')
+    cands, unsub = he.join_candidates(plain, html)
+    assert gen in cands and real in cands            # both candidates surfaced
+    assert cands[0] == gen                           # the "Join" anchor is still the primary
+    assert unsub == "https://tracking.icims.com/f/a/UNSUB~~/AAIB5hA~/t"
+    assert unsub not in cands                         # the unsubscribe link is never a candidate
+
+
+def test_verify_events_offline_marks_direct_teams_meet_as_zoom():
+    # a DIRECT Teams/Meet room (no Zoom meeting_id) is still attendable offline — no network hop
+    teams = _inv(meeting_id=None, join_url=(
+        "https://teams.microsoft.com/l/meetup-join/19%3ameeting_x%40thread.v2/0"))
+    meet = _inv(meeting_id=None, join_url="https://meet.google.com/abc-defg-hij")
+    he.verify_events([teams, meet], live=False)
+    assert teams["verify"] == "zoom" and meet["verify"] == "zoom"
+    assert he.classify_event(teams) == "attendable"
+    assert he.classify_event(meet) == "attendable"
+
+
 # ---- zoom meeting id -------------------------------------------------------------
 def test_zoom_meeting_id():
     assert he.zoom_meeting_id(

@@ -364,6 +364,72 @@ def candidate_detail(persona: dict | None, *, fallback_name: str = "") -> dict:
     return {"full_name": full_name, "state": state, "age": estimate_age(resume)}
 
 
+def candidate_brief(persona: dict | None) -> dict:
+    """The interview 'legend' for the user who will attend AS this synthetic persona — a
+    structured dossier distilled from persona.json (NO fabrication: every field is already
+    in the persona/résumé). Powers the funnel candidate card + cabinet prep screen so the
+    attendee can answer 'tell me about yourself' and the standard mass-hiring screeners
+    consistently with the résumé. Pure; missing fields come back empty and the UI omits them."""
+    persona = persona or {}
+    prof = persona.get("profile") or {}
+    facts = persona.get("facts") or {}
+    resume = prof.get("resume") or persona.get("resume") or {}
+    pi = resume.get("personal_info") or {}
+
+    # work history — top 3, newest first (as stored)
+    exp = []
+    for e in (resume.get("experience") or [])[:3]:
+        if not isinstance(e, dict):
+            continue
+        exp.append({
+            "company": (e.get("company") or "").strip(),
+            "title": (e.get("title") or "").strip(),
+            "dates": (e.get("dates") or "").strip(),
+        })
+    # education — top 2
+    edu = []
+    for e in (resume.get("education") or [])[:2]:
+        if not isinstance(e, dict):
+            continue
+        edu.append({
+            "degree": (e.get("degree") or "").strip(),
+            "school": (e.get("school") or "").strip(),
+            "field": (e.get("field") or "").strip(),
+            "year": str(e.get("year") or "").strip(),
+        })
+    # skills — flatten the grouped map / list, dedup, cap
+    skills: list[str] = []
+    sg = resume.get("skills_grouped")
+    if isinstance(sg, dict):
+        for grp in sg.values():
+            if isinstance(grp, list):
+                skills += [str(s).strip() for s in grp if str(s).strip()]
+    elif isinstance(sg, list):
+        skills += [str(s).strip() for s in sg if str(s).strip()]
+    seen: set[str] = set()
+    skills = [s for s in skills if not (s.lower() in seen or seen.add(s.lower()))][:12]
+
+    auth = (prof.get("work_authorization") or "").strip()
+    needs_sp = str(prof.get("needs_sponsorship") or "").strip()
+    return {
+        "headline": (resume.get("headline") or "").strip(),
+        "years_experience": prof.get("years_experience") if isinstance(prof.get("years_experience"), int) else None,
+        "work_authorization": auth,                       # e.g. "U.S. Citizen"
+        "needs_sponsorship": needs_sp,                    # "No" for a US persona
+        "english_level": (facts.get("english_level") or "").strip(),
+        "education_level": (facts.get("education_level") or "").strip(),
+        "city": (prof.get("city") or "").strip(),
+        "state": (prof.get("state") or "").strip(),
+        "street_address": (prof.get("street_address") or "").strip(),
+        "zip_code": str(prof.get("zip_code") or "").strip(),
+        "location": (prof.get("location") or pi.get("location") or "").strip(),
+        "linkedin": (prof.get("linkedin_url") or "").strip(),
+        "experience": exp,
+        "education": edu,
+        "skills": skills,
+    }
+
+
 def resume_pdf_path(mailbox: str, **kw) -> str | None:
     """Path to the persona's generated résumé PDF (``resume.pdf`` in its newest prefill dir),
     or None when absent (the caller then hides the button / renders on the fly)."""
@@ -801,6 +867,7 @@ def export_for_site(*, resolve: bool = True, include_dead: bool = False) -> dict
                 "phone": (prof.get("phone") if isinstance(prof, dict) else "") or "",
                 # The persona's email IS its takhet.com mailbox (and the address printed on the résumé).
                 "email": (prof.get("email") if isinstance(prof, dict) else "") or mbx,
+                "brief": candidate_brief(persona),  # interview 'legend' for the attendee
                 "has_resume": has_resume,
                 "join_url": cj.get("join_url") or "",
                 "tracking_url": cj.get("tracking_url") or "",

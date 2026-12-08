@@ -362,6 +362,17 @@ def windows_texts(windows, zone: str = "America/New_York",
     return ", ".join(days), f"{', '.join(ev)} · {', '.join(loc)} по Алматы"
 
 
+def windows_ended(windows, now: float | None = None, grace: float = 3600.0) -> tuple[bool, int | None]:
+    """PURE: (ended, last_end_ts). ended=True only when there ARE parsed windows and every one ended
+    more than ``grace`` s ago; no windows → (False, None) — unknown, never invented."""
+    ends = [int(e) for _s, e in (windows or [])]
+    if not ends:
+        return False, None
+    now = time.time() if now is None else now
+    last = max(ends)
+    return last <= now - grace, last
+
+
 def _iso(ts: int) -> str:
     return datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -1121,8 +1132,11 @@ def export_for_site(*, resolve: bool = True, include_dead: bool = False) -> dict
         # With windows the texts become RU labels; without, the existing texts stay (never invented).
         date_text, time_text = g.get("date_text") or "", g.get("time_text") or ""
         wins: list = []
+        ended, last_end = False, None
         try:
-            wins = upcoming_windows([w for i in invites for w in (i.get("windows") or [])], now)
+            all_wins = [w for i in invites for w in (i.get("windows") or [])]
+            ended, last_end = windows_ended(all_wins, now)
+            wins = upcoming_windows(all_wins, now)
             if wins:
                 zone = next((i.get("window_zone") for i in invites if i.get("windows")), None)
                 date_text, time_text = windows_texts(wins, zone or "America/New_York")
@@ -1137,6 +1151,8 @@ def export_for_site(*, resolve: bool = True, include_dead: bool = False) -> dict
             "date_text": date_text,
             "time_text": time_text,
             "windows": [{"start": _iso(s), "end": _iso(e)} for s, e in wins],
+            "ended": bool(ended),
+            "last_window_end": _iso(last_end) if last_end else None,
             "status": cls,
             "latest_ts": g.get("latest_ts") or 0,
             "candidates": cands,

@@ -690,3 +690,22 @@ def test_windows_never_invented():
     assert he.parse_event_windows("at least 3–6 months of experience on Saturday", inv) == []
     assert he.parse_event_windows("", inv) == []
     assert he.windows_texts([]) == ("", "")
+
+
+def test_windows_ended_all_past_beyond_grace():
+    now = _ts(2026, 12, 8, 12)
+    wins = [(_ts(2026, 11, 21, 15), _ts(2026, 11, 21, 19)), (_ts(2026, 11, 22, 15), _ts(2026, 11, 22, 19))]
+    ended, last = he.windows_ended(wins, now)
+    assert ended is True and he._iso(last) == "2026-11-22T19:00:00Z"
+
+
+def test_windows_ended_false_when_any_recent_or_upcoming():
+    now = _ts(2026, 12, 8, 12)
+    assert he.windows_ended([(_ts(2026, 12, 8, 9), _ts(2026, 12, 8, 11, 30))], now)[0] is False  # 30 min ago
+    assert he.windows_ended([(_ts(2026, 12, 1, 9), _ts(2026, 12, 1, 12)),
+                             (_ts(2026, 12, 9, 15), _ts(2026, 12, 9, 19))], now)[0] is False
+
+
+def test_windows_ended_unknown_without_windows():
+    assert he.windows_ended([], _ts(2026, 12, 8)) == (False, None)
+    assert he.windows_ended(None) == (False, None)

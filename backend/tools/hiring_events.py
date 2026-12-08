@@ -754,7 +754,7 @@ def export_for_site(*, resolve: bool = True, include_dead: bool = False) -> dict
     """JSON-safe snapshot of the hiring-event funnel for the wesimplify board.
 
     Returns ``{generated_ts, events:[{key, meeting_id, join_url, role, schedule,
-    window, status, candidates:[{token, name, state, age, phone, has_resume,
+    window, status, candidates:[{token, name, state, age, phone, email, has_resume,
     join_url, tracking_url, differs}]}]}``. `status` ∈ attendable|expired|unverified
     (from :func:`classify_event` over the group's freshest invite). Best-effort: a
     broken row is skipped, never raises."""
@@ -799,6 +799,8 @@ def export_for_site(*, resolve: bool = True, include_dead: bool = False) -> dict
                 "state": detail.get("state") or (prof.get("state") if isinstance(prof, dict) else "") or "",
                 "age": detail.get("age"),
                 "phone": (prof.get("phone") if isinstance(prof, dict) else "") or "",
+                # The persona's email IS its takhet.com mailbox (and the address printed on the résumé).
+                "email": (prof.get("email") if isinstance(prof, dict) else "") or mbx,
                 "has_resume": has_resume,
                 "join_url": cj.get("join_url") or "",
                 "tracking_url": cj.get("tracking_url") or "",

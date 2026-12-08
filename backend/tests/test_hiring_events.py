@@ -586,3 +586,107 @@ def test_auto_distribute_never_assigns_expired(monkeypatch):
     monkeypatch.setattr(ivdb, "set_event_claim", lambda *a, **k: called.append(a))
     r = he.auto_distribute()
     assert r["assigned"] == 0 and called == []                      # expired room never assigned
+
+
+# ---- concrete event windows (site export) ---------------------------------------------------
+import datetime as _dt
+
+
+def _ts(y, mo, d, h=0, mi=0):
+    return int(_dt.datetime(y, mo, d, h, mi, tzinfo=_dt.timezone.utc).timestamp())
+
+
+def _iso_pairs(wins):
+    return [(he._iso(s), he._iso(e)) for s, e in wins]
+
+
+_TP_WEEKEND = """Hello,
+Event Hours:
+Please join anytime during our open hours at your convenience:
+  - Saturday: 10:00 am – 2:00 pm EST
+  - Sunday: 10:00 am- 2pm EST
+Zoom Meeting Link: https://tracking.icims.com/f/a/xyz~~
+Open roles:
+7am-3:30 pm EST Mon-FRI | Sandersville, Georgia
+"""
+
+
+def test_windows_multi_day_weekdays_next_occurrence_from_invite():
+    # sent Fri 2026-12-11 → «Saturday/Sunday» = Dec 12/13; the «| …» job-listing row is noise
+    inv = _ts(2026, 12, 11, 16, 0)
+    wins = he.parse_event_windows(_TP_WEEKEND, inv)
+    assert _iso_pairs(wins) == [("2026-12-12T15:00:00Z", "2026-12-12T19:00:00Z"),
+                               ("2026-12-13T15:00:00Z", "2026-12-13T19:00:00Z")]
+    d, t = he.windows_texts(wins, "America/New_York")
+    assert d == "сб 12 дек, вс 13 дек"
+    assert t == "10:00–14:00 EST · 20:00–00:00 по Алматы"
+
+
+def test_windows_sent_on_the_event_saturday_includes_that_day():
+    inv = _ts(2026, 11, 21, 16, 22)          # Sat 11:22 EST, the event is running
+    wins = he.parse_event_windows(_TP_WEEKEND, inv)
+    assert _iso_pairs(wins)[0] == ("2026-11-21T15:00:00Z", "2026-11-21T19:00:00Z")
+    assert len(wins) == 2
+
+
+def test_windows_month_date_list_with_between_and():
+    body = ("Thank you for applying to Teleperformance. After reviewing your application, we are "
+            "pleased to invite you to attend our Virtual Interview Room today and Friday, November 19 "
+            "and 20, between 10:00 AM and 3:00 PM EST.\nPlease allow a minimum of 2 hours.")
+    wins = he.parse_event_windows(body, _ts(2026, 11, 19, 14, 19))
+    assert _iso_pairs(wins) == [("2026-11-19T15:00:00Z", "2026-11-19T20:00:00Z"),
+                               ("2026-11-20T15:00:00Z", "2026-11-20T20:00:00Z")]
+
+
+def test_windows_date_range_missing_year_rolls_forward_and_central_zone():
+    body = "Join us December 30 – January 2 from 9 – 1pm CST for our virtual hiring event."
+    wins = he.parse_event_windows(body, _ts(2026, 12, 20, 12))
+    assert len(wins) == 4
+    assert he._iso(wins[0][0]) == "2026-12-30T15:00:00Z"     # 09:00 CST = 15:00Z
+    assert he._iso(wins[-1][1]) == "2027-01-02T19:00:00Z"    # into the NEXT year
+    # a month-date already behind the invite date → next year
+    wins2 = he.parse_event_windows("Event: January 5, 10:00 AM - 2:00 PM PST", _ts(2026, 12, 20))
+    assert _iso_pairs(wins2) == [("2027-01-05T18:00:00Z", "2027-01-05T22:00:00Z")]
+
+
+def test_windows_single_day_with_year_and_separate_time_line():
+    body = "Virtual Hiring Event: Tuesday, December 15, 2026\nTime: 9:30 AM – 5:00 PM ET\n"
+    wins = he.parse_event_windows(body, _ts(2026, 12, 1), context="Tuesday, December 15, 2026")
+    assert _iso_pairs(wins) == [("2026-12-15T14:30:00Z", "2026-12-15T22:00:00Z")]
+
+
+def test_windows_weekday_range_from_context_line():
+    body = "Hiring Event: Monday–Friday\nTime: 9:30 AM – 5:00 PM ET\n"
+    wins = he.parse_event_windows(body, _ts(2026, 12, 7, 12))   # Mon Dec 7
+    assert len(wins) == 5
+    assert he._iso(wins[0][0]) == "2026-12-07T14:30:00Z"
+    assert he._iso(wins[-1][0]) == "2026-12-11T14:30:00Z"
+
+
+def test_windows_dst_boundary_uses_wall_clock():
+    # US DST ends Sun 2026-11-01: «EST» 10:00 is 14:00Z on Sat (EDT in force), 15:00Z on Sun
+    body = "- Saturday: 10:00 am – 2:00 pm EST\n- Sunday: 10:00 am – 2:00 pm EST"
+    wins = he.parse_event_windows(body, _ts(2026, 10, 30, 12))
+    assert _iso_pairs(wins) == [("2026-10-31T14:00:00Z", "2026-10-31T18:00:00Z"),
+                               ("2026-11-01T15:00:00Z", "2026-11-01T19:00:00Z")]
+    d, t = he.windows_texts(wins, "America/New_York")
+    assert "EDT" in t and "EST" in t
+
+
+def test_windows_past_dropped_running_and_recent_kept():
+    wins = [(_ts(2026, 12, 5, 15), _ts(2026, 12, 5, 19)),     # long over
+            (_ts(2026, 12, 8, 10), _ts(2026, 12, 8, 11, 30)),  # ended 30 min ago → kept
+            (_ts(2026, 12, 8, 11), _ts(2026, 12, 8, 15)),      # running
+            (_ts(2026, 12, 9, 15), _ts(2026, 12, 9, 19))]      # upcoming
+    now = _ts(2026, 12, 8, 12)
+    up = he.upcoming_windows(wins + wins, now)
+    assert up == wins[1:]
+
+
+def test_windows_never_invented():
+    inv = _ts(2026, 12, 1)
+    assert he.parse_event_windows("Join anytime 10:00 am – 2:00 pm EST!", inv) == []   # no day
+    assert he.parse_event_windows("Saturday: 10:00 am – 2:00 pm", inv) == []           # no zone
+    assert he.parse_event_windows("at least 3–6 months of experience on Saturday", inv) == []
+    assert he.parse_event_windows("", inv) == []
+    assert he.windows_texts([]) == ("", "")

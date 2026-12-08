@@ -141,6 +141,231 @@ def extract_schedule(plain: str) -> tuple[str, str]:
     return date_text, time_text
 
 
+# ---- concrete event WINDOWS (for the site export) ----------------------------------------------
+# The invite body states the hours in prose — «- Saturday: 10:00 am – 2:00 pm EST», «today and
+# Friday, November 19 and 20, between 10:00 AM and 3:00 PM EST», «Hiring Event: Monday–Friday» +
+# «Time: 9:30 AM – 5:00 PM ET». These helpers turn that into CONCRETE UTC windows. PURE, and they
+# NEVER invent: a time range with no day/date or no time zone (in its line, the few lines above it,
+# or elsewhere in the same invite) yields nothing. Zone abbreviations name a US wall clock — EST in
+# July is read as Eastern local time (zoneinfo applies EDT) — so DST is always correct.
+_WIN_TZ = {"et": "America/New_York", "est": "America/New_York", "edt": "America/New_York",
+           "eastern": "America/New_York",
+           "ct": "America/Chicago", "cst": "America/Chicago", "cdt": "America/Chicago",
+           "central": "America/Chicago",
+           "mt": "America/Denver", "mst": "America/Denver", "mdt": "America/Denver",
+           "mountain": "America/Denver",
+           "pt": "America/Los_Angeles", "pst": "America/Los_Angeles", "pdt": "America/Los_Angeles",
+           "pacific": "America/Los_Angeles"}
+_AP = r"([ap])\.?\s?m\b\.?"
+_WIN_RANGE_RE = re.compile(
+    r"(?<![\d:])(\d{1,2})(?::(\d{2}))?\s*(?:" + _AP + r")?\s*(?:-|–|—|to|and|until|till)\s*"
+    r"(\d{1,2})(?::(\d{2}))?\s*" + _AP +
+    r"(?:\s*\(?\s*(ET|EST|EDT|CT|CST|CDT|MT|MST|MDT|PT|PST|PDT|Eastern|Central|Mountain|Pacific)\b)?",
+    re.I)
+_WIN_TZ_RE = re.compile(r"\b(ET|EST|EDT|CT|CST|CDT|MT|MST|MDT|PT|PST|PDT)\b")
+_FULL_WD = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_WD_NAME = r"(monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?"
+_WD_RANGE_RE = re.compile(r"\b" + _WD_NAME + r"\s*(?:-|–|—|to|through|thru)\s*" + _WD_NAME + r"\b", re.I)
+_WD_ONE_RE = re.compile(r"\b" + _WD_NAME + r"\b", re.I)
+_MONTHS = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6, "jul": 7, "aug": 8,
+           "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+_MON_NAME = (r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+             r"sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?")
+_DAYNUM = r"(\d{1,2})(?:st|nd|rd|th)?\b"
+# «November 22–23», «Nov 30 – Dec 1», «November 19 and 20», «December 13, 2026», «Nov 10 to 13, 2026»
+_MDATE_RE = re.compile(
+    r"\b" + _MON_NAME + r"\s+" + _DAYNUM +
+    r"(?:\s*(?:-|–|—|to|through|thru)\s*(?:" + _MON_NAME + r"\s+)?" + _DAYNUM + r")?"
+    r"((?:\s*(?:,|and|&)\s*\d{1,2}(?:st|nd|rd|th)?\b(?!\s*(?::|[ap]\.?\s?m\b)))*)"
+    r"(?:,?\s*((?:19|20)\d{2}))?", re.I)
+_REL_RE = re.compile(r"\b(today|tonight|tomorrow)\b", re.I)
+
+
+def _win_mins(h: str, mm: str | None, ap: str | None) -> int:
+    hh = int(h) % 12
+    if ap and ap.lower() == "p":
+        hh += 12
+    return hh * 60 + int(mm or 0)
+
+
+def _time_ranges(line: str) -> list[tuple[int, int, str | None]]:
+    """[(start_min, end_min, tz_abbr|None)] — end ≤ start means it ends after midnight."""
+    out = []
+    for m in _WIN_RANGE_RE.finditer(line or ""):
+        h1, m1, ap1, h2, m2, ap2, tz = m.groups()
+        if int(h1) > 12 or int(h2) > 12:
+            continue
+        b = _win_mins(h2, m2, ap2)
+        if ap1:
+            a = _win_mins(h1, m1, ap1)
+        else:                                # «10 – 2pm»: share the end's meridiem unless that
+            a = _win_mins(h1, m1, ap2)       # puts the start after the end → it was the morning
+            if a >= b:
+                a = _win_mins(h1, m1, "a")
+        if a == b:
+            continue
+        out.append((a, b, tz))
+    return out
+
+
+def _day_spec(line: str, base: datetime.date) -> list[datetime.date]:
+    """Concrete local dates a line names. Month-dates win (a weekday next to one is descriptive);
+    else weekday names / «Monday–Friday» / today / tomorrow → their NEXT occurrence on or after
+    ``base`` (the invite's local date). A missing year → the first one not before the invite."""
+    line = line or ""
+    dates: list[datetime.date] = []
+
+    def _mk(mon: int, day: int, year: str | None) -> datetime.date | None:
+        try:
+            if year:
+                return datetime.date(int(year), mon, day)
+            d = datetime.date(base.year, mon, day)
+            if d < base - datetime.timedelta(days=1):
+                d = datetime.date(base.year + 1, mon, day)
+            return d
+        except ValueError:
+            return None
+
+    for m in _MDATE_RE.finditer(line):
+        mon1, d1, mon2, d2, extra, year = m.groups()
+        m1 = _MONTHS[mon1[:3].lower()]
+        first = _mk(m1, int(d1), year)
+        if not first:
+            continue
+        if d2:
+            m2 = _MONTHS[mon2[:3].lower()] if mon2 else m1
+            last = _mk(m2, int(d2), year or None)
+            if last and last < first and not year:      # «Dec 30 – Jan 2» crosses the year
+                last = _mk(m2, int(d2), str(first.year + 1))
+            if last and 0 <= (last - first).days <= 14:
+                dates += [first + datetime.timedelta(days=i) for i in range((last - first).days + 1)]
+            else:
+                dates.append(first)
+        else:
+            dates.append(first)
+        for n in re.findall(r"\d{1,2}", extra or ""):
+            d = _mk(m1, int(n), year)
+            if d:
+                dates.append(d)
+    if dates:
+        return sorted(set(dates))
+    wds: list[int] = []
+    for m in _WD_RANGE_RE.finditer(line):
+        a, b = _FULL_WD.index(m.group(1).lower()), _FULL_WD.index(m.group(2).lower())
+        i = a
+        while True:
+            wds.append(i)
+            if i == b:
+                break
+            i = (i + 1) % 7
+    rest = _WD_RANGE_RE.sub(" ", line)
+    wds += [_FULL_WD.index(m.group(1).lower()) for m in _WD_ONE_RE.finditer(rest)]
+    for wd in dict.fromkeys(wds):
+        dates.append(base + datetime.timedelta(days=(wd - base.weekday()) % 7))
+    for m in _REL_RE.finditer(line):
+        dates.append(base + datetime.timedelta(days=1 if m.group(1).lower() == "tomorrow" else 0))
+    return sorted(set(dates))
+
+
+def parse_event_windows(plain: str, invite_ts: float | int | None,
+                        context: str = "") -> list[tuple[int, int]]:
+    """PURE: every concrete event window in an invite body → sorted [(start_utc_ts, end_utc_ts)].
+
+    Line-based: a line carrying a time range uses the days/dates on the SAME line, else those of
+    the nearest of the 3 lines above it, else ``context`` (e.g. the «Hiring Event: …» date line).
+    The zone comes from the range itself, else any other zone abbreviation in the invite. Lines
+    with «|» (job-listing rows like «7am-3:30 pm EST Mon-FRI | Sandersville, Georgia») are noise
+    and skipped. Nothing parseable → []. Never invents a day, a time or a zone."""
+    from zoneinfo import ZoneInfo
+    if not plain or not invite_ts:
+        return []
+    lines = [ln.strip() for ln in plain.replace("\r", "").split("\n")]
+    lines = [ln for ln in lines if ln and "|" not in ln]
+    # fallback zone: the first one any time range states, else a bare abbreviation on a range line
+    any_tz = next((tz for ln in lines for _a, _b, tz in _time_ranges(ln) if tz), None)
+    if not any_tz:
+        mt = next((m for ln in lines if _time_ranges(ln) for m in [_WIN_TZ_RE.search(ln)] if m), None)
+        any_tz = mt.group(1) if mt else None
+    out: set[tuple[int, int]] = set()
+    for i, ln in enumerate(lines):
+        rngs = _time_ranges(ln)
+        if not rngs:
+            continue
+        for a, b, tz in rngs:
+            zone_key = (tz or any_tz or "").lower()
+            if zone_key not in _WIN_TZ:
+                continue
+            zone = ZoneInfo(_WIN_TZ[zone_key])
+            base = datetime.datetime.fromtimestamp(float(invite_ts), zone).date()
+            days = _day_spec(ln, base)
+            j = i - 1
+            while not days and j >= max(0, i - 3):
+                if not _time_ranges(lines[j]):
+                    days = _day_spec(lines[j], base)
+                j -= 1
+            if not days and context:
+                days = _day_spec(context, base)
+            for d in days:
+                # zoneinfo resolves the offset from the WALL time → DST-correct on either side
+                s = datetime.datetime(d.year, d.month, d.day, a // 60, a % 60, tzinfo=zone)
+                ed = d + datetime.timedelta(days=1) if b <= a else d
+                bb = b % 1440
+                e = datetime.datetime(ed.year, ed.month, ed.day, bb // 60, bb % 60, tzinfo=zone)
+                out.add((int(s.timestamp()), int(e.timestamp())))
+    return sorted(out)
+
+
+def _zone_of_window(plain: str) -> str:
+    """IANA zone the invite's hours are stated in (for the RU labels); Eastern when unknown."""
+    for ln in (plain or "").split("\n"):
+        for _a, _b, tz in _time_ranges(ln):
+            if tz and tz.lower() in _WIN_TZ:
+                return _WIN_TZ[tz.lower()]
+    return "America/New_York"
+
+
+def upcoming_windows(windows, now: float | None = None, grace: float = 3600.0) -> list[tuple[int, int]]:
+    """PURE: the still-relevant windows — upcoming, running, or ended < ``grace`` s ago. Deduped,
+    sorted by start."""
+    now = time.time() if now is None else now
+    return sorted({(int(s), int(e)) for s, e in (windows or []) if e > now - grace})
+
+
+_RU_WD = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+_RU_MON_G = ("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
+
+
+def windows_texts(windows, zone: str = "America/New_York",
+                  local_zone: str = "Asia/Almaty") -> tuple[str, str]:
+    """PURE: RU (date_text, time_text) for concrete windows, e.g. («сб 13 дек, вс 14 дек»,
+    «10:00–14:00 EST · 20:00–00:00 по Алматы»). Days in the event's zone; the abbreviation is the
+    one actually in force that day (EST/EDT); differing hours are listed per distinct range."""
+    from zoneinfo import ZoneInfo
+    if not windows:
+        return "", ""
+    ez, lz = ZoneInfo(zone), ZoneInfo(local_zone)
+    days: list[str] = []
+    ev: list[str] = []
+    loc: list[str] = []
+    for s, e in windows:
+        ss, ee = (datetime.datetime.fromtimestamp(s, ez), datetime.datetime.fromtimestamp(e, ez))
+        dl = f"{_RU_WD[ss.weekday()]} {ss.day} {_RU_MON_G[ss.month - 1]}"
+        if dl not in days:
+            days.append(dl)
+        el = f"{ss:%H:%M}–{ee:%H:%M} {ss.tzname()}"
+        if el not in ev:
+            ev.append(el)
+        ls, le = datetime.datetime.fromtimestamp(s, lz), datetime.datetime.fromtimestamp(e, lz)
+        ll = f"{ls:%H:%M}–{le:%H:%M}"
+        if ll not in loc:
+            loc.append(ll)
+    return ", ".join(days), f"{', '.join(ev)} · {', '.join(loc)} по Алматы"
+
+
+def _iso(ts: int) -> str:
+    return datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def extract_role(subject: str, plain: str) -> str:
     """A concise role label: the body's "hiring Remote …" phrase first (most specific),
     else the subject tail after an en/em dash, else a neutral default."""
@@ -648,6 +873,12 @@ def _parse_invite(row: dict) -> dict | None:
     candidates, _unsub = join_candidates(plain, html)
     tracking_url = candidates[0] if candidates else None
     invite_ts = int(row.get("date_ts") or 0)
+    # Concrete event windows (UTC) for the site export — best-effort, a parse miss → [].
+    try:
+        windows = parse_event_windows(plain, invite_ts, context=date_text)
+        window_zone = _zone_of_window(plain)
+    except Exception:
+        windows, window_zone = [], "America/New_York"
     # Booking DEADLINE for THIS candidate — the SAME logic as the «Собес» surface: an explicit
     # «within N days» / «by <date>» window is a real countdown, else an ESTIMATE from invite +
     # DEFAULT_DAYS. Best-effort — a parse miss must never drop the invite.
@@ -683,6 +914,8 @@ def _parse_invite(row: dict) -> dict | None:
         "role": role,
         "tracking_url": tracking_url,
         "join_candidates": candidates,
+        "windows": windows,
+        "window_zone": window_zone,
         "deadline_ts": deadline_ts,
         "deadline_days": deadline_days,
         "deadline_estimated": deadline_estimated,
@@ -884,14 +1117,26 @@ def export_for_site(*, resolve: bool = True, include_dead: bool = False) -> dict
             })
         if not cands:
             continue
+        # Concrete UPCOMING/running windows from every invite of this room (ended >1h ago dropped).
+        # With windows the texts become RU labels; without, the existing texts stay (never invented).
+        date_text, time_text = g.get("date_text") or "", g.get("time_text") or ""
+        wins: list = []
+        try:
+            wins = upcoming_windows([w for i in invites for w in (i.get("windows") or [])], now)
+            if wins:
+                zone = next((i.get("window_zone") for i in invites if i.get("windows")), None)
+                date_text, time_text = windows_texts(wins, zone or "America/New_York")
+        except Exception:
+            wins = []
         out_events.append({
             "key": g.get("key"),
             "meeting_id": gmid,
             "join_url": g.get("join_url") or "",
             "role": g.get("role") or "Remote CSR",
-            "schedule": " · ".join(x for x in (g.get("date_text"), g.get("time_text")) if x),
-            "date_text": g.get("date_text") or "",
-            "time_text": g.get("time_text") or "",
+            "schedule": " · ".join(x for x in (date_text, time_text) if x),
+            "date_text": date_text,
+            "time_text": time_text,
+            "windows": [{"start": _iso(s), "end": _iso(e)} for s, e in wins],
             "status": cls,
             "latest_ts": g.get("latest_ts") or 0,
             "candidates": cands,

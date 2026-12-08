@@ -910,7 +910,40 @@ def nopecha() -> dict:
     v = _env_value("NOPECHA_KEY")
     if not v:
         return _row("Ключ решателя капч", "down", "NOPECHA_KEY не задан", hint)
-    return _row("Ключ решателя капч", "ok", f"задан ({len(v)} символов)", hint)
+    status, detail = nopecha_verdict(_nopecha_status(v))
+    return _row("Ключ решателя капч", status, detail, hint)
+
+
+def _nopecha_status(key: str) -> dict | None:
+    """GET api.nopecha.com/status (free, spends no credit). None on any network/parse error. The
+    key goes only into the request — never into a log line or the returned dict."""
+    try:
+        import httpx
+        r = httpx.get("https://api.nopecha.com/status", params={"key": key}, timeout=_PROBE_TIMEOUT)
+        d = r.json()
+        return {k: d.get(k) for k in ("plan", "status", "credit", "quota", "ttl")} if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+def nopecha_verdict(st: dict | None) -> tuple[str, str]:
+    """PURE: (status, detail) for a NopeCHA /status payload. Presence of the key is NOT enough
+    (2026-12-05: the Starter plan expired, credit hit 0, the row still read «ok» for days while the
+    TP lane confirmed 0/22 — every drive stalled on the hCaptcha)."""
+    if not st:
+        return "warn", "api.nopecha.com не ответил — баланс не проверен"
+    plan, state, credit = st.get("plan") or "?", st.get("status") or "?", st.get("credit")
+    if str(state).lower() != "active":
+        return "down", f"тариф {plan}: {state}, кредит {credit} — нужно продлить подписку"
+    try:
+        c = int(credit or 0)
+    except (TypeError, ValueError):
+        c = 0
+    if c <= 0:
+        return "down", f"тариф {plan}: кредит 0 (квота {st.get('quota')}) — капчи не решаются"
+    if c < 200:
+        return "warn", f"тариф {plan}: осталось {c} кредитов"
+    return "ok", f"тариф {plan}: {c} кредитов"
 
 
 def telegram() -> dict:

@@ -305,3 +305,12 @@ def test_plural_and_restart_growth():
     assert health._restart_growth("svc", 6, now + 600, st) == 1
     assert health._restart_growth("svc", 8, now + 1200, st) == 3
     assert health._restart_growth("svc", 8, now + 7200, st) == 0         # old samples pruned (>1h)
+
+
+def test_nopecha_verdict_expired_and_zero_credit_are_down():
+    from backend.tools import health
+    assert health.nopecha_verdict({"plan": "Starter", "status": "Expired", "credit": 0})[0] == "down"
+    assert health.nopecha_verdict({"plan": "Starter", "status": "Active", "credit": 0})[0] == "down"
+    assert health.nopecha_verdict({"plan": "Starter", "status": "Active", "credit": 50})[0] == "warn"
+    assert health.nopecha_verdict({"plan": "Starter", "status": "Active", "credit": 1500})[0] == "ok"
+    assert health.nopecha_verdict(None)[0] == "warn"

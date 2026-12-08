@@ -709,3 +709,39 @@ def test_windows_ended_false_when_any_recent_or_upcoming():
 def test_windows_ended_unknown_without_windows():
     assert he.windows_ended([], _ts(2026, 12, 8)) == (False, None)
     assert he.windows_ended(None) == (False, None)
+
+
+# ---- 2026-11-23 subject drift: TP dropped «hiring event» from the subject --------------------------
+def test_is_hiring_event_tp_soft_subjects_and_sagility():
+    icims = "teleperformance+email+abc-123@talent.icims.com"
+    assert he.is_hiring_event("Urgent! Teleperformance is Hiring!", icims)
+    assert he.is_hiring_event(
+        "Next Steps for Your Application – Remote Customer Service Representative", icims)
+    assert he.is_hiring_event(
+        "You're Invited! Attend Our Sagility Virtual Hiring Event and Receive Immediate Consideration",
+        "sagility@myworkday.com")
+    # sender gate still holds; a bare «Next Steps» without «– Remote» is not an invite
+    assert not he.is_hiring_event("Next Steps for Your Application – Remote CSR", "jobs@greenhouse.io")
+    assert not he.is_hiring_event("Next Steps for Your Application", icims)
+
+
+def test_soft_subject_requires_event_body(tmp_path):
+    p = tmp_path / "m.eml"
+    p.write_text("From: x@talent.icims.com\nSubject: Urgent! Teleperformance is Hiring!\n"
+                 "Content-Type: text/plain\n\nWe are hiring nationwide, apply on our site.\n")
+    row = {"subject": "Urgent! Teleperformance is Hiring!",
+           "from_email": "teleperformance+email+a@talent.icims.com", "path": str(p),
+           "path_hash": "h", "date_ts": 1796400000, "mailbox": "a@takhet.com"}
+    assert he._parse_invite(row) is None
+    p.write_text("From: x@talent.icims.com\nSubject: Urgent! Teleperformance is Hiring!\n"
+                 "Content-Type: text/plain\n\nWe are hosting virtual hiring events.\n"
+                 "Zoom Meeting Link: https://teleperformance.zoom.us/j/2634528544\n")
+    inv = he._parse_invite(row)
+    assert inv and inv["tracking_url"] == "https://teleperformance.zoom.us/j/2634528544"
+
+
+def test_pipe_schedule_row_parsed_but_job_rows_skipped():
+    body = "Join Our Virtual Hiring Event\nMonday - Friday | 10:00 AM - 3:00 PM EST\n"
+    w = he.parse_event_windows(body, 1796400000)   # Fri 2026-12-04
+    assert len(w) == 5
+    assert he.parse_event_windows("7am-3:30 pm EST Mon-FRI | Sandersville, Georgia", 1796400000) == []

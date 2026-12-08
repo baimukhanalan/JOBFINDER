@@ -430,6 +430,18 @@ US-residential slot in the moment one is available) WITHOUT degrading what works
 
 - **ts-egress nodes must stay `--shields-up`.** A userspace `tailscaled` serves tailnet connections from loopback, so without shields any tailnet peer reaches the whole server `127.0.0.1` (MySQL, SMTP relay via mynetworks, Webmin). `join_argv`/probe pass `--shields-up`; outbound SOCKS/`tailscale nc` are unaffected. Check: `tailscale --socket=<sock> debug prefs` -> `ShieldsUp: true`.
 **Mass-hiring funnel recovery (2026-11-17)**
+- **Hiring-event SUBJECT drift 2026-11-23 + NopeCHA expiry 2026-12-05 (`hiring_events.py`, `health.nopecha`).**
+  TP kept running its standing Zoom hiring events but stopped saying «hiring event» in the subject: invites now arrive
+  as «Urgent! Teleperformance is Hiring!» and «Next Steps for Your Application – Remote Customer Service
+  Representative» (body: «Join Our Virtual Hiring Event», «Monday - Friday | 10:00 AM - 3:00 PM EST»). Matched now as
+  SOFT subjects (`_SOFT_SUBJECT_RE`, accepted only when the body mentions the hiring event/Zoom); the `Days | time`
+  pipe row is parsed (`_PIPE_SCHED_RE`; job-listing `… | City` rows still skipped). Sagility mails its «Virtual
+  Hiring Event» from `sagility@myworkday.com` → `sagility` added to the sender gate. Separately the TP apply lane
+  went 20/22 → 0/22 confirmed on 2026-12-05: the NopeCHA Starter plan EXPIRED (credit 0), every drive stalls on the
+  first-step hCaptcha, and after 6 unconfirmed runs the stuck-guard skips ALL TP jobs → no TP acks, no Hallo
+  invites, no new hiring-event invites. `health.nopecha` used to report «ok» on key PRESENCE only; it now probes
+  `api.nopecha.com/status` (free) and goes `down` on expired/0 credit. After the owner renews, run the TP cron once
+  with `TP_STUCK_GUARD=0` (else the guard holds the jobs ~72h).
 - **Experis «Application Next Steps» = a one-click EMAIL survey that moves the application forward (2026-11-18,
   `tools/experis_survey.py`, cron `40 */4`).** After a Manpower/Experis guest apply, `jobs@experis.com` asks «What work
   arrangement are you seeking?» (~440 unanswered). Each option is a link → `experis.com/?survey=<b64>` → a Herefish

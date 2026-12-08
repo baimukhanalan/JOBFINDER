@@ -40,7 +40,16 @@ _SUBJECT_RE = re.compile(
     # TP et al. now blast «Virtual Recruiting Office/Event» invites — same mass Zoom-room hiring
     # event, different wording. Catch those + a bare «recruiting event». The SENDER gate keeps this
     # BPO-only, so a 1:1 «Recruiter Screen/Call/interview» from a real company stays in the «Собес» pool.
-    r"|virtual\s+recruiting\s+(?:office|event)|recruiting\s+event)", re.I)
+    r"|virtual\s+recruiting\s+(?:office|event)|recruiting\s+event"
+    # Drift 2026-11-23: TP stopped saying «hiring event» in the SUBJECT — the same standing Zoom
+    # hiring-event invites now arrive as «Urgent! Teleperformance is Hiring!» and «Next Steps for
+    # Your Application – Remote Customer Service Representative». These SOFT subjects are only an
+    # invite when the BODY confirms it (``_SOFT_SUBJECT_RE`` + ``_EVENT_BODY_RE`` in _parse_invite).
+    r"|teleperformance\s+is\s+hiring|next\s+steps\s+for\s+your\s+application\s*[-–—]\s*remote)", re.I)
+# Subjects that are NOT self-evidently an event — the body must mention the Zoom hiring event.
+_SOFT_SUBJECT_RE = re.compile(
+    r"teleperformance\s+is\s+hiring|next\s+steps\s+for\s+your\s+application", re.I)
+_EVENT_BODY_RE = re.compile(r"hiring\s+(?:event|session)|zoom", re.I)
 # Broadened 2026-09-24: the «Hiring Event» subject is the strong signal — capture the invite from
 # ANY mass-hiring BPO that runs virtual hiring events (was TP/icims-only, so a fresh TTEC/ModernHire
 # «Virtual Hiring Event» invite never showed on the board). Subject-gated so it can't false-positive
@@ -48,6 +57,8 @@ _SUBJECT_RE = re.compile(
 _SENDER_RE = re.compile(
     r"(teleperformance|talent\.icims\.com|\bttec\b|modernhire|modern\s*hire|concentrix|"
     r"foundever|sutherland|conduent|alorica|sitel|gainwell|maximus|"
+    # Sagility mails its «Virtual Hiring Event» invites from ``sagility@myworkday.com`` (2026-12-08).
+    r"sagility|"
     # Kelly Services — domain-anchored so a person merely NAMED "Kelly" in from_email isn't swept in.
     r"kellyservices|mykelly|kelly\.com)", re.I)
 
@@ -61,10 +72,11 @@ _MATCH_SQL = (
     "     OR from_email ILIKE '%alorica%' OR from_email ILIKE '%sitel%' "
     "     OR from_email ILIKE '%gainwell%' OR from_email ILIKE '%maximus%' "
     "     OR from_email ILIKE '%kellyservices%' OR from_email ILIKE '%mykelly%' "
-    "     OR from_email ILIKE '%kelly.com%') "
+    "     OR from_email ILIKE '%kelly.com%' OR from_email ILIKE '%sagility%') "
     "AND (subject ILIKE '%virtual hiring event%' OR subject ILIKE '%hiring event%' "
     "     OR subject ILIKE '%virtual recruiting office%' OR subject ILIKE '%virtual recruiting event%' "
-    "     OR subject ILIKE '%recruiting event%')"
+    "     OR subject ILIKE '%recruiting event%' OR subject ILIKE '%teleperformance is hiring%' "
+    "     OR subject ~* 'next\\s+steps\\s+for\\s+your\\s+application\\s*[-–—]\\s*remote')"
 )
 
 # icims click-tracking link shape (redirects to the real Zoom room).
@@ -179,6 +191,10 @@ _MDATE_RE = re.compile(
     r"((?:\s*(?:,|and|&)\s*\d{1,2}(?:st|nd|rd|th)?\b(?!\s*(?::|[ap]\.?\s?m\b)))*)"
     r"(?:,?\s*((?:19|20)\d{2}))?", re.I)
 _REL_RE = re.compile(r"\b(today|tonight|tomorrow)\b", re.I)
+_PIPE_SCHED_RE = re.compile(
+    r"^(?P<days>(?:" + _WD_NAME + r")(?:\s*(?:-|–|—|to|through|thru|,|&|and)\s*" + _WD_NAME + r")*)\s*\|\s*"
+    r"(?P<time>\d{1,2}(?::\d{2})?\s*(?:[ap]\.?\s?m\.?)?\s*(?:-|–|—|to)\s*\d{1,2}(?::\d{2})?\s*[ap]\.?\s?m\.?"
+    r"\s*(?:ET|EST|EDT|CT|CST|CDT|MT|MST|MDT|PT|PST|PDT)?)\s*$", re.I)
 
 
 def _win_mins(h: str, mm: str | None, ap: str | None) -> int:
@@ -280,6 +296,9 @@ def parse_event_windows(plain: str, invite_ts: float | int | None,
     if not plain or not invite_ts:
         return []
     lines = [ln.strip() for ln in plain.replace("\r", "").split("\n")]
+    # «Monday - Friday | 10:00 AM - 3:00 PM EST» (TP «Next Steps» invite) is a SCHEDULE row, not a
+    # job-listing row: weekday spec before the pipe + a bare time range after it → keep it.
+    lines = [_PIPE_SCHED_RE.sub(r"\g<days> \g<time>", ln) for ln in lines]
     lines = [ln for ln in lines if ln and "|" not in ln]
     # fallback zone: the first one any time range states, else a bare abbreviation on a range line
     any_tz = next((tz for ln in lines for _a, _b, tz in _time_ranges(ln) if tz), None)
@@ -879,6 +898,10 @@ def _parse_invite(row: dict) -> dict | None:
                 html = full.get("html") or ""
         except Exception:
             pass
+    # a SOFT subject («Teleperformance is Hiring!», «Next Steps …») is an invite ONLY when the body
+    # actually announces the Zoom hiring event — never sweep in a plain recruiter blast.
+    if _SOFT_SUBJECT_RE.search(subject) and not _EVENT_BODY_RE.search(plain + " " + html):
+        return None
     date_text, time_text = extract_schedule(plain)
     role = extract_role(subject, plain)
     candidates, _unsub = join_candidates(plain, html)

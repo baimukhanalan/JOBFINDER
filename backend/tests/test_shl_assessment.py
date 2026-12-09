@@ -180,8 +180,10 @@ def test_agreement_scale_routes_to_likert():
     assert sa._classify_item("I enjoy helping customers solve their problems.", opts) == "likert"
 
 
-def test_ability_items_are_never_auto_answered():
-    # numeric options / true-false / an ability question => 'ability' => _pick_answer returns None
+def test_ability_items_are_classified_and_deferred_to_the_solver():
+    # numeric options / true-false / an ability question => 'ability'. The deterministic picker has no
+    # favourable-profile answer for these, so _pick_answer returns None + kind='ability'; answer_scored
+    # then ATTEMPTS them via the solver chain (bank → correct-answer solver → advancing pick).
     assert sa._is_ability_item("What is the value of 12 × 7?", ["74", "84", "94", "104"]) is True
     assert sa._is_ability_item("Based on the passage above, is the statement true?",
                                ["True", "False", "Cannot say"]) is True
@@ -192,6 +194,13 @@ def test_ability_items_are_never_auto_answered():
     assert sa._is_ability_item("Using the table, what was total revenue?", ["$1,200", "$2,400"], has_table=True) is True
     # SJT sentences are NOT ability
     assert sa._is_ability_item(_SJT_Q, _SJT_OPTS) is False
+
+
+def test_solve_ability_returns_none_when_no_options():
+    import asyncio
+    # the solver helper is a pure guard: <2 options => None (never raises, never touches a model).
+    assert asyncio.run(sa._solve_ability("What is 2 + 2?", ["4"])) is None
+    assert asyncio.run(sa._solve_ability("", [])) is None
 
 
 def test_attention_check_selects_instructed_option():

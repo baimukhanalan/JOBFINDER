@@ -24,8 +24,8 @@ What this driver DOES: drive the SHL front-door (incl. the About-You **Submit** 
 dim feed passes), reach the AMCAT handoff, and REPORT the WCI200 real-camera wall
 (`blocked_proctor_camera`). If a real camera device ever exists here, the AMCAT battery is COGNITIVE
 (numerical/verbal/logical + AMPI personality + SVAR) — the harvester's `AmcatAdapter` is the answering
-engine, and per the etalon boundary any ability/knowledge item must go to a human (never auto-solved);
-`answer_scored` (below) only applies to the minority SHL-OPQ `label.question-answer-label` markup.
+engine and attempts every item (cognitive included) via the solver chain; `answer_scored` (below)
+only applies to the minority SHL-OPQ `label.question-answer-label` markup.
 
 Headful is mandatory (SHL/AMCAT reject headless): run under DISPLAY=:98 + `sg mail`. The fake camera is
 served via Chromium's fake-device flags (see `camera_launch_args`).

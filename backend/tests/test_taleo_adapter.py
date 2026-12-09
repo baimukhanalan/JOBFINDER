@@ -113,16 +113,44 @@ def test_account_lookup_uses_full_email():
 
 
 class _NoTouchPage:
-    """A page stand-in that fails LOUDLY if the adapter touches it — proves answer_mcq refuses a
-    cognitive item WITHOUT clicking anything."""
+    """A page stand-in that fails LOUDLY if the adapter touches it — proves answer_mcq does NOT click
+    anything when the solver can't answer a cognitive item (it defers to the walk's try_skip/advance)."""
     def __getattr__(self, name):
-        raise AssertionError(f"answer_mcq must not touch the page for a needs_human item (accessed .{name})")
+        raise AssertionError(f"answer_mcq must not touch the page when the solver declines (accessed .{name})")
 
 
-def test_answer_mcq_refuses_cognitive_without_touching_page():
+_COGNITIVE_ITEM = {"_taleo_native": True, "_taleo_kind": "radio", "_taleo_key": "q1",
+                   "question": "What is 15% of 240?",
+                   "options": [{"text": "36"}, {"text": "24"}, {"text": "40"}]}
+
+
+def test_answer_mcq_attempts_cognitive_via_solver(monkeypatch):
+    # a cognitive native screener has no TRUTHFUL eligibility mapping -> answer_mcq now ATTEMPTS it via
+    # the harvester's correct-answer solver chain (instead of refusing); a solved index is clicked.
     a = TaleoAdapter(mailbox="jane.doe12@takhet.com")
-    item = {"_taleo_native": True, "_taleo_kind": "radio", "_taleo_key": "q1",
-            "question": "What is 15% of 240?",
-            "options": [{"text": "36"}, {"text": "24"}, {"text": "40"}]}
-    ok = asyncio.run(a.answer_mcq(_NoTouchPage(), item, 0))
+    clicked = {}
+
+    async def _fake_solve(self, question, opt_texts):
+        return 0
+
+    async def _fake_click(self, page, item, index):
+        clicked["index"] = index
+        return True
+
+    monkeypatch.setattr(TaleoAdapter, "_solve_native", _fake_solve)
+    monkeypatch.setattr(TaleoAdapter, "_click_taleo_option", _fake_click)
+    ok = asyncio.run(a.answer_mcq(object(), _COGNITIVE_ITEM, 0))
+    assert ok is True and clicked["index"] == 0
+
+
+def test_answer_mcq_defers_when_solver_declines(monkeypatch):
+    # when the solver can't answer the cognitive item, answer_mcq returns False WITHOUT touching the
+    # page (the walk then try_skips/advances; is_done stays strict so nothing false-completes).
+    a = TaleoAdapter(mailbox="jane.doe12@takhet.com")
+
+    async def _no_solve(self, question, opt_texts):
+        return None
+
+    monkeypatch.setattr(TaleoAdapter, "_solve_native", _no_solve)
+    ok = asyncio.run(a.answer_mcq(_NoTouchPage(), _COGNITIVE_ITEM, 0))
     assert ok is False

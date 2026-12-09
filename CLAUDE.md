@@ -415,7 +415,7 @@ the TP cron once with `TP_STUCK_GUARD=0` (else the guard holds jobs ~72h).
 <token>` link). `discover.MATCHERS['hallo']` matches hallo.ai OR teleperformance(non-icims)+plain/encoded links; `discover()`
 walks each mailbox newest-first taking the first that CARRIES a link. `mail_indexer._maybe_trigger_hallo` gates on TP sender +
 invite subjects (needs indexer restart). Hallo open prompts are PARAPHRASED per invite → `core._open_prompt_answer` tries
-`bank.similar_answer` (content-word Jaccard ≥0.45). Figure-reasoning items stay guesses until a vision solver is funded.
+`bank.similar_answer` (content-word Jaccard ≥0.45). Figure-reasoning items are attempted via the vision solver (presolve CLI + screenshot), replayed from the bank once keyed.
 
 **Experis «Application Next Steps»** = a one-click EMAIL survey (`tools/experis_survey.py`, cron `40 */4`): each option → a
 Herefish iframe with the answer pre-selected → Submit POSTs `completeSurvey`. Always «None of the above» (W2). Headful real
@@ -554,18 +554,19 @@ does assessment".** **Concentrix is LIVE end-to-end** (create-account NO reCAPTC
   generic selects never). Also drives the Transcom probe (`apply.careers.transcom.com` host). Tests: `test_avature.py`.
 - **Maximus SHL/OPQ auto-completion** (`tools/shl_assessment.py`) — the one fully-passable assessment. REAL headful browser
   (`DISPLAY=:98`+`sg mail`; SHL rejects headless). `run_intro(link,persona,*,complete_scored=)`; with `SHL_COMPLETE_SCORED`
-  (SYNTHETIC only) → `answer_scored`. **HARD BOUNDARY: a COGNITIVE/KNOWLEDGE item is NEVER auto-solved** (`_is_ability_item`→
-  `needs_human`). Answer bank `data/shl_answer_bank.json`. `shl_assess_runner.py` autonomous (`--drain`, file-locked). EVENT-
+  (SYNTHETIC only) → `answer_scored`. COGNITIVE/KNOWLEDGE items (`_is_ability_item`) are ATTEMPTED via the solver chain (banked
+  answer → local model → `answer_key.solve_one`), falling back to an advancing pick — not hard-stopped. Answer bank
+  `data/shl_answer_bank.json`. `shl_assess_runner.py` autonomous (`--drain`, file-locked). EVENT-
   DRIVEN: `mail_indexer._maybe_trigger_shl` (restart indexer after touching the hook). **Never mark completed on weak heuristics**
   (progress≥99 / no `/opq/` in url / a "Reminder" email which LAGS) — ONLY truth = portal "0 assessments left". Do NOT wire
-  `talentcentral@shl.com` into the trigger (that's TP AMCAT, cognitive, human-only). **PHONE-EGRESS ESCAPE HATCH:** the SHL portal
+  `talentcentral@shl.com` into the trigger (that's TP AMCAT, a different flow). **PHONE-EGRESS ESCAPE HATCH:** the SHL portal
   TCP-BLOCKS the DC IP after volume → `_shl_proxy(name)` routes the headful browser through a live phone slot (`SHL_PROXY`
   overrides). Tests: `test_shl_assessment.py`.
 - **Teleperformance / iCIMS** (`tools/icims_recon.py`, cron `mass_hiring_apply_tp_cron`) — FULL-AUTO from DC IP with paid NopeCHA
   (`ICIMS_NOPECHA=1 ICIMS_PROXY=` DIRECT). Profile(+résumé+emailed code)→Questions→EEO→screener→submit. **State gotcha:** State is
   an AJAX dropdown that auto-fired `parentValue=-999`; `_load_state_via_fetch` reads Country's committed value + injects + syncs,
   and because `_tp_fill` re-fills every tick + wipes it, **ADVANCE in the SAME tick**. Screener/EEO in `strategies/icims.py`.
-  `--workers N`. Heavy on NopeCHA credit. Post-apply assessment = AMCAT (cognitive, human-only). FREE path = `extension_tp/`
+  `--workers N`. Heavy on NopeCHA credit. Post-apply assessment = AMCAT (cognitive; harvester attempts it via the solver chain). FREE path = `extension_tp/`
   (owner-run MV3). Tests: `test_tp_apply_cron.py`.
 - **TTEC / Oracle Taleo** (`tools/taleo_recon.py`, cron `mass_hiring_apply_taleo_cron`, `TALEO_ADVANCE=1`) — full-auto, no
   captcha. Drives `ttec.taleo.net` (register→emailed code→info+languages→prescreening→WOTC→CC-305→submit). Doable =
@@ -683,7 +684,7 @@ harver,taleo}.py`. CLI `harvest_runner.py`. Bank/media gitignored.
 - **`taleo_ttec`** (adapter `adapters/taleo.py`, SUBCLASSES `HarverAdapter`, platform=`harver`): TTEC "Required Assessments" links
   go Taleo Privacy→login→HARVER. `enter()` = Harver's `_taleo_handoff` (Privacy "I Accept" → Taleo login with saved creds
   `taleo_accounts.json`, username=email localpart → Harver). Registered in `harvest_runner.ADAPTERS`+`_MAILBOX_ADAPTERS`. Native-
-  Taleo fallback answers eligibility/consent via `truthful_answer()`, cognitive → `needs_human`. Single-use tokens; 8 no-creds
+  Taleo fallback answers eligibility/consent via `truthful_answer()`; a cognitive/unmapped item is attempted via the solver chain (`answer_key.solve_one`), else deferred to skip/advance. Single-use tokens; 8 no-creds
   invites hit a login wall (no recovery). Tests: `test_taleo_adapter.py`.
 - **PARALLEL Taleo/Harver drain** (`tools/parallel_taleo_drain.py`): N lanes on ONE `:98`. CAMERA is SHARED (v4l2loopback
   `/dev/video0` broadcasts to many readers, `max_openers=10`; ONE shared feeder `camera_daemon`, lanes run `CAMERA_SHARED_READER=1`

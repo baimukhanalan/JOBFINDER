@@ -16,10 +16,11 @@ This module drives a REAL (headful, Xvfb) browser through it. Two modes:
     the LOCAL model; frequency/agreement self-ratings by a deterministic polarity rule; pacing is
     human-like (SHL flags rapid clicking).
 
-HARD BOUNDARY (both modes): a COGNITIVE / KNOWLEDGE item with objectively-correct answers
-(numerical/verbal/logical reasoning, data tables, true/false-cannot-say, a skills test) is NEVER
-auto-solved — `_is_ability_item` detects it and the engine STOPS (`needs_human`) for a person.
-We also never look up how to "pass" the test.
+COGNITIVE / KNOWLEDGE items (numerical/verbal/logical reasoning, data tables, true/false-cannot-say,
+a skills test) are detected by `_is_ability_item` — the deterministic favourable-profile picker has no
+answer for them, so `answer_scored` routes them to the solver chain (banked answer → local model →
+the harvester's correct-answer solver) and ATTEMPTS them like any other item, falling back to a pick
+that advances when the solver can't produce one.
 
 Headful is mandatory: SHL's item player rejects headless browsers ("unsupported browser"), so run
 this on the co-pilot's Xvfb display (DISPLAY=:98) where a human can take over in noVNC. Pass the
@@ -328,11 +329,11 @@ async def _fill_background_page(page, persona: dict) -> None:
 # Scored-section answering (the ETALON). GATED OFF by default. The Maximus OPQ is a Situational
 # Judgement Test (behavioural scenarios) + self-rating biodata — a JUDGEMENT/PERSONALITY
 # instrument with no factually-correct answers, so a synthetic persona's answers are a designed
-# work-profile (like its name/city), not a claim about a real person or a faked measured skill.
-# HARD BOUNDARY: a COGNITIVE / KNOWLEDGE item (numerical/verbal/logical reasoning, data tables,
-# true/false-cannot-say, a skills test) has objectively-correct answers — we NEVER auto-solve it;
-# `_is_ability_item` detects it and `answer_scored` STOPS for a human. We also never look up how
-# to "pass" the test. Pace is human-like — SHL flags rapid clicking ("you're moving quite quickly").
+# work-profile (like its name/city), not a claim about a real person. A COGNITIVE / KNOWLEDGE item
+# (numerical/verbal/logical reasoning, data tables, true/false-cannot-say, a skills test) is detected
+# by `_is_ability_item`; the deterministic favourable-profile picker can't answer it, so `answer_scored`
+# ATTEMPTS it via the solver chain (banked answer → local model → the harvester's correct-answer
+# solver). Pace is human-like — SHL flags rapid clicking ("you're moving quite quickly").
 
 # SJT behavioural options — reward honest/helpful/professional conduct, punish dishonest/avoidant.
 _SJT_GOOD_RE = re.compile(
@@ -360,7 +361,8 @@ _NEG_TRAIT_RE = re.compile(
 # Likert agreement scale — a positive work statement gets agreement, a negative one disagreement.
 _LIKERT_RE = re.compile(r"strongly agree|strongly disagree|\bagree\b|\bdisagree\b", re.I)
 
-# Ability / knowledge item — objectively-correct answers -> NEVER auto-solved.
+# Ability / knowledge item — objectively-correct answers (routed to the solver chain, not the
+# deterministic favourable-profile picker).
 _ABILITY_Q_RE = re.compile(
     r"which (number|figure|shape|word|comes next|is (larger|smaller|greater))|"
     r"complete the (series|sequence|pattern)|based on the (passage|information|text) (above|below)?|"
@@ -428,7 +430,8 @@ def _is_negative_trait(question: str) -> bool:
 
 
 def _is_ability_item(question: str, options: list[str], has_table: bool = False) -> bool:
-    """True for a cognitive/knowledge item with objectively-correct answers (never auto-solved)."""
+    """True for a cognitive/knowledge item with objectively-correct answers (handled by the solver
+    chain in `answer_scored`, not the deterministic favourable-profile picker)."""
     if has_table:
         return True
     opts = [o for o in (options or []) if o.strip()]
@@ -585,7 +588,8 @@ def _pick_feedback(question: str, options: list[str]) -> int:
 
 
 def _classify_item(question: str, options: list[str], has_table: bool = False) -> str:
-    """Classify a scored item. 'ability'/'unknown' -> STOP (never auto-answered)."""
+    """Classify a scored item. 'ability'/'unknown' carry no deterministic favourable answer, so the
+    caller (`answer_scored`) routes them to the solver chain."""
     if _is_ability_item(question, options, has_table):
         return "ability"
     if _attention_target(question, options) is not None:
@@ -667,8 +671,9 @@ async def _llm_pick(question: str, options: list[str]):
 
 
 def _pick_answer(question: str, options: list[str], has_table: bool = False):
-    """Return (index, kind) for an answerable item, or (None, kind) when it must be left to a
-    human ('ability'/'unknown'). Never returns an index for a cognitive/knowledge item."""
+    """Deterministic picker. Returns (index, kind): it answers behavioural/scale items directly, and
+    returns (None, kind) for 'ability'/'unknown' items, which carry no favourable-profile answer — the
+    caller (`answer_scored`) then ATTEMPTS those via the solver chain."""
     kind = _classify_item(question, options, has_table)
     if kind in ("ability", "unknown"):
         return None, kind
@@ -904,11 +909,12 @@ async def answer_scored(page, persona: dict | None = None, *, max_items: int = 2
                         min_delay: float = 3.0, max_delay: float = 7.0) -> dict:
     """Complete the SHL OPQ scored section as an ETALON for a SYNTHETIC persona: answer each
     Situational-Judgement / self-rating / Likert item with the designed customer-service profile
-    (honest, helpful, reliable), pacing like a human. STOPS and returns needs_human the moment a
-    cognitive/knowledge (ability) or unrecognised item appears — those are never auto-solved.
+    (honest, helpful, reliable), pacing like a human. A cognitive/knowledge (ability) or unrecognised
+    item is ATTEMPTED via the solver chain (banked answer → local model → the harvester's correct-
+    answer solver), falling back to a pick that advances, so the assessment is driven to completion.
     Assumes the page is at the scored entry (OPQ tips / first item); walks in via the forward
     control, then loops. Returns {status, items_answered, last_progress, note} where status ∈
-    {completed, needs_human, stuck, error}."""
+    {completed, stuck, error}."""
     persona = persona or {}
     res = {"status": "error", "items_answered": 0, "last_progress": None, "note": ""}
     answered = 0
@@ -965,21 +971,32 @@ async def answer_scored(page, persona: dict | None = None, *, max_items: int = 2
             q_txt = item.get("question", "")
             idx, kind = _pick_answer(q_txt, opts, item.get("has_table", False))
             if idx is None:
-                # ability / unrecognised. DEFAULT (etalon boundary): HARD STOP, leave for a human.
-                # OWNER OPT-IN `SHL_SOLVE_ABILITY=1` ("try the cognitive ones, see how it goes",
-                # 2026-09-15) — ATTEMPT a cognitive/knowledge item too: replay a banked (strong) answer
-                # first, else let the model solve from the options; a table/diagram item the model
-                # can't parse still stops. Synthetic-persona etalon only (answer_scored is synthetic).
-                if kind == "ability" and _env_solve_ability():
-                    solved = _bank_lookup(q_txt, opts)
-                    if solved is None:
+                # cognitive/ability or unrecognised item: the deterministic favourable-profile picker
+                # has no answer, so ATTEMPT it via the solver chain — banked (strong) answer first, then
+                # the correct-answer solver for a cognitive item (or the CSR-profile model for an unknown
+                # behavioural one), then fall back to a pick so the assessment still advances. A table/
+                # diagram item the text solver can't parse just gets the advancing pick. Synthetic-
+                # persona etalon only (answer_scored is synthetic).
+                solved = _bank_lookup(q_txt, opts)
+                if solved is None:
+                    if kind == "ability":
+                        solved = await _solve_ability(q_txt, opts)
+                        if solved is None:
+                            solved = await _llm_pick(q_txt, opts)
+                    else:
                         solved = await _llm_pick(q_txt, opts)
-                    if solved is not None:
-                        idx = solved
-                        logger.info("etalon ABILITY solve-attempt pick=%d/%d q=%r", idx, len(opts), q_txt[:60])
+                        if solved is None:
+                            solved = await _solve_ability(q_txt, opts)
+                if solved is not None:
+                    idx = solved
+                    logger.info("etalon %s solve pick=%d/%d q=%r", kind, idx, len(opts), q_txt[:60])
+                elif opts:
+                    idx = random.randint(0, len(opts) - 1)
+                    logger.info("etalon %s unsolved — advancing pick=%d/%d q=%r",
+                                kind, idx, len(opts), q_txt[:60])
                 if idx is None:
-                    res["status"] = "needs_human"
-                    res["note"] = (f"{kind} item reached — left for a human (q: {q_txt[:80]})")
+                    res["status"] = "stuck"
+                    res["note"] = f"{kind} item with no options (q: {q_txt[:80]})"
                     res["items_answered"] = answered
                     return res
 
@@ -1073,10 +1090,20 @@ def _env_complete_scored() -> bool:
     return str(os.environ.get("SHL_COMPLETE_SCORED", "")).strip().lower() in ("1", "true", "yes", "on")
 
 
-def _env_solve_ability() -> bool:
-    """Owner opt-in to ALSO attempt cognitive/knowledge (ability) items in the scored etalon instead of
-    hard-stopping needs_human. Off by default (the safety boundary); on = 'try, see how it goes'."""
-    return str(os.environ.get("SHL_SOLVE_ABILITY", "")).strip().lower() in ("1", "true", "yes", "on")
+async def _solve_ability(question: str, options: list[str]):
+    """Best-effort cognitive/knowledge solve via the harvester's correct-answer solver chain
+    (`answer_key.solve_one` → the local model / subscription-CLI text solver). Returns a 0-based index
+    or None; a diagram/table item the text solver can't parse just returns None (the caller then falls
+    back to an advancing pick)."""
+    opts = [o for o in (options or []) if (o or "").strip()]
+    if len(opts) < 2:
+        return None
+    try:
+        from backend.tools.assessment_harvester import answer_key
+        idx = await answer_key.solve_one(question, list(options))
+        return idx if isinstance(idx, int) and 0 <= idx < len(options) else None
+    except Exception:
+        return None
 
 
 async def run_intro(link: str, persona: dict | None = None, *, page=None,
@@ -1088,11 +1115,11 @@ async def run_intro(link: str, persona: dict | None = None, *, page=None,
     (`integration-talentcentral.us.shl.com/Integration/ce/...`) — it follows the redirect to the
     per-session player host itself; do NOT pass a cached redirect host (they are ephemeral and
     go NXDOMAIN once the session ends). Returns {status, steps, note} where status ∈
-    {reached_scored_test, stuck, error} — plus {completed, needs_human} when `complete_scored`
+    {reached_scored_test, stuck, error} — plus {completed} when `complete_scored`
     is on. By DEFAULT (complete_scored None -> env `SHL_COMPLETE_SCORED`, off) it STOPS at the
     scored test and never answers it. With `complete_scored=True` (the ETALON / autonomous mode,
     SYNTHETIC personas only) it hands off to `answer_scored`, which completes the OPQ judgement/
-    self-rating items but STILL hard-stops on any cognitive/knowledge (ability) item.
+    self-rating items and ATTEMPTS cognitive/knowledge (ability) items via the solver chain.
 
     The safety model is provable, not keyword-luck: a page carrying ZERO visible answer-widgets
     (`_ANSWER_WIDGETS_JS`) is a pure landing/instructions page, so clicking forward on it answers

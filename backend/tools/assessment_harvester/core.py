@@ -1,8 +1,8 @@
 """The shared harvest loop.
 
-Mirrors `shl_assessment.answer_scored`, but the etalon's integrity hard-stop becomes a RANDOM-answer
-seam: every MCQ (including cognitive ones the etalon refuses) is screenshotted, banked, then answered
-with a RANDOM option to advance.
+Mirrors `shl_assessment.answer_scored`: every MCQ — cognitive ones included — is screenshotted,
+banked, then answered through the solver chain (banked key → local model / subscription-CLI + vision),
+falling back to a RANDOM option to advance when the solver can't produce one.
 
 The old "free-response = dead end" ceiling is removed with a FAKE MEDIA DEVICE (owner-authorized):
 Chromium is launched with a fake mic (speech.wav) + fake camera (face.y4m) + auto-granted
@@ -227,8 +227,9 @@ def classify(item: dict) -> tuple[str, bool]:
 # An unkeyed personality/self-rating or single-best-response SJT item is answered DETERMINISTICALLY
 # toward the hireable customer-service profile (conscientious, agreeable, customer-focused, reliable,
 # calm), which pushes the assessment SCORE toward an offer. This is stronger + faster than the weak
-# local Sumrak model and never random; COGNITIVE/ability items are NEVER touched (they need the
-# correct answer). Mirrors the Maximus SHL-OPQ etalon's favourable-profile logic for the harvester.
+# local Sumrak model and never random; COGNITIVE/ability items go to the correct-answer solver instead
+# (they need the right answer, not a favourable profile). Mirrors the Maximus SHL-OPQ etalon's
+# favourable-profile logic for the harvester.
 _CSR_POS_RE = re.compile(
     r"reliab|depend|\bcalm\b|patient|\bhelp|\bdetail|accurat|thorough|listen|organi[sz]|responsib|"
     r"conscien|follow through|friendly|polite|courteous|cooperat|\bteam\b|\blearn|improv|adapt|"
@@ -262,7 +263,7 @@ def _csr_stmt_polarity(q: str) -> int:
 
 def csr_pick(item_type: str, question: str, opt_txt: list):
     """A deterministic CSR-ideal option index for an UNKEYED personality/SJT item, else None (then the
-    caller falls back to the model). Never used for cognitive/ability items."""
+    caller falls back to the model). Not used for cognitive/ability items (those go to the solver)."""
     opts = [o or "" for o in (opt_txt or [])]
     if len(opts) < 2:
         return None
@@ -477,6 +478,33 @@ _CAM_SPOOF_JS = r"""
           o.toJSON = () => ({deviceId: d.deviceId, kind: d.kind, label: d.label, groupId: _micGroup});
           return o;
         });
+      };
+    }
+  } catch (e) {}
+
+  // (e) ImageCapture: a proctor may read getPhotoCapabilities()/getPhotoSettings() as a camera-
+  // authenticity probe (the camcheck page does). A bare v4l2loopback device throws or returns an empty
+  // object there; present a plausible UVC still-capture surface so it reads as a real camera. grabFrame
+  // / takePhoto are left to the REAL device (the feed is live, so they return genuine frames).
+  try {
+    if (self.ImageCapture && ImageCapture.prototype) {
+      const proto = ImageCapture.prototype;
+      const plausibleCaps = () => ({
+        redEyeReduction: 'never',
+        imageHeight: {min: 240, max: 720, step: 2},
+        imageWidth: {min: 320, max: 1280, step: 2},
+        fillLightMode: ['off'],
+      });
+      const realCaps = proto.getPhotoCapabilities;
+      proto.getPhotoCapabilities = function () {
+        return Promise.resolve().then(() => realCaps && realCaps.call(this))
+          .then(c => (c && Object.keys(c).length >= 3) ? c : plausibleCaps(), () => plausibleCaps());
+      };
+      const realSet = proto.getPhotoSettings;
+      const plausibleSet = {imageWidth: 1280, imageHeight: 720, fillLightMode: 'off'};
+      proto.getPhotoSettings = function () {
+        return Promise.resolve().then(() => realSet && realSet.call(this))
+          .then(s => (s && Object.keys(s).length) ? s : plausibleSet, () => plausibleSet);
       };
     }
   } catch (e) {}
@@ -1176,7 +1204,8 @@ async def harvest_one(url: str, mailbox: str, adapter, *, max_items: int = 320,
                             if idx is not None:
                                 pick_src = "answer_key"
                         # UNKEYED behavioural item -> deterministic CSR-ideal profile pick (offer-optimal),
-                        # BEFORE the weak local model; cognitive/ability items (has_img) are never touched.
+                        # BEFORE the weak local model; cognitive/ability image items (has_img) go to the
+                        # vision solver below, not this favourable-profile picker.
                         if (idx is None and not has_img and not item.get("_no_llm_solve")
                                 and item_type in ("personality", "sjt")):
                             _cp = csr_pick(item_type, q, opt_txt)

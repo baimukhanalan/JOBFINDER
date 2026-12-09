@@ -5,11 +5,12 @@ RANDOMLY (owner-authorized — random answers deliberately FAIL the scored test;
 CAPTURE the questions, not pass), and saves every question + all answer options + a screenshot of
 each item into a unified, platform-scoped question bank (`backend/data/assessment_bank.json`).
 
-This is DISTINCT from `shl_assessment.py` (the etalon, which answers to PASS the Maximus OPQ and
-hard-stops on cognitive items). The harvester's boundary is purely mechanical: it can screenshot +
-bank a cognitive MCQ and click a random option, but it cannot produce a valid answer for a
-FREE-RESPONSE item (typing/speaking/video) — there it captures the prompt + a screenshot and then
-the run stalls at that gate (the honest ceiling).
+This is DISTINCT from `shl_assessment.py` (the etalon, which answers to PASS the Maximus OPQ). The
+harvester screenshots + banks every item (so a solved answer replays instantly next time) and attempts
+each MCQ — cognitive ones included — through the solver chain (banked key → local model / subscription-
+CLI + vision), falling back to a pick that advances when the solver can't produce one. A FREE-RESPONSE
+item (typing/speaking/video) is driven via the fake-media path; one that can't be driven captures the
+prompt + a screenshot and the run stalls at that gate.
 
 Shared core (`core.harvest`) + per-platform adapters (`adapters/`). The etalon files are NOT
 touched; the SHL adapter (future) imports their battle-tested helpers rather than duplicating them.

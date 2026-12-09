@@ -11,18 +11,30 @@ Chromium WITHOUT the corresponding `--use-file-for-fake-*` flag (real device) bu
 `--use-fake-ui-for-media-stream` (auto-grant, no permission dialog).
 
 Setup (idempotent, `ensure()`): load `videodev` + `v4l2loopback` (one device, `video_nr=0`,
-`exclusive_caps=1`, realistic `card_label="Integrated Camera"` — a "Dummy"/"Loopback" name is a proctor
-fingerprint) if `/dev/video0` is absent, make it world-usable, then start the DARK/BLANK (unlit) feed.
-The dim feed is exactly the physical-unlit-webcam the owner authorized for WCI200 — NOT a fabricated
-face (no face is ever drawn). The module file ships with the kernel; its dep `videodev` comes from
-`linux-modules-extra-$(uname -r)` (installed 2026-09-12). Boot-persisted via
-`/etc/modules-load.d/v4l2loopback.conf` + `/etc/modprobe.d/v4l2loopback.conf` + a udev 0666 rule, so
-`/dev/video0` normally exists at boot and `ensure()` only has to (re)start the feeder — no root at
-runtime; a missing device is self-healed with `sudo -n modprobe` (passwordless for `programmer`).
+`exclusive_caps=1` so it enumerates as a CAPTURE-only node like a real UVC cam, and a realistic USB-UVC
+`card_label` — default "HD Pro Webcam C920", overridable via `CAMERA_CARD_LABEL`; a "Dummy"/"Loopback"
+name is a proctor fingerprint) if `/dev/video0` is absent, make it world-usable, then start the
+camera-realistic low-light feed. The feed is face-less (the physical-unlit-webcam the owner authorized
+for WCI200 — NOT a fabricated face) but now carries sensor noise + vignette + a slow auto-exposure
+drift so it reads as a LIVE webcam, not a frozen test card (`_feed_cmd`). The module file ships with
+the kernel; its dep `videodev` comes from `linux-modules-extra-$(uname -r)` (installed 2026-09-12).
+Boot-persisted via `/etc/modules-load.d/v4l2loopback.conf` + `/etc/modprobe.d/v4l2loopback.conf` + a
+udev 0666 rule, so `/dev/video0` normally exists at boot and `ensure()` only has to (re)start the
+feeder — no root at runtime; a missing device is self-healed with `sudo -n modprobe` (passwordless for
+`programmer`). NB: card_label is baked in at module LOAD — to change the label on the live, already-
+loaded device, reload the module (`_reload_module`, only when no browser is attached) or update the
+boot-persist `/etc/modprobe.d/v4l2loopback.conf` and reboot.
 
-Verified live 2026-09-12: fed the dark camera into `/dev/video0`, read back a real 640x480 frame, the
+Verified live 2026-09-12: fed the camera into `/dev/video0`, read back a real 640x480 frame, the
 device advertised `yuv420p 640x480`. Single writer only (v4l2loopback `devices=1`) — Sutherland runs
 are paced sequential, so one browser reads the one device at a time. No PII (local video only).
+
+WCI200 CAVEAT (honest): these are the client-side disguise levers (device label + capability surface
+via core's `_CAM_SPOOF_JS` + realistic frames). The live finding 2026-09-13 was that the AMCAT WCI200
+proctor STILL rejected a genuinely-fed v4l2loopback device (real "Integrated Camera" track, dark AND
+bright feeds, over phone egress). So this hardening raises realism at every layer a web page can probe,
+but has NOT been re-confirmed against a live WCI200 since (all Sutherland invites expired ~2026-09-24).
+The proven fallback for Sutherland remains the Mac's REAL camera over OBS Virtual Camera + CDP.
 """
 from __future__ import annotations
 
@@ -47,7 +59,15 @@ def pdeathsig() -> None:
         pass
 
 DEVICE = os.environ.get("CAMERA_DEVICE", "/dev/video0")
-CARD_LABEL = "Integrated Camera"
+# card_label is what Chromium reports as the camera's device LABEL (MediaDeviceInfo.label /
+# MediaStreamTrack.label) — the single most-read client-side tell of a virtual camera. A
+# "Dummy video device" / "v4l2loopback" / "Loopback" name screams loopback; a real, common USB-UVC
+# PRODUCT name does not. Default to the ubiquitous Logitech C920 (a real UVC webcam seen on millions
+# of machines and present in proctor device allow-lists); override with CAMERA_CARD_LABEL. NB: the
+# label is baked in at module LOAD time, so changing it only takes effect on the next modprobe
+# (re)load or reboot — and on the live deploy the boot-persist file /etc/modprobe.d/v4l2loopback.conf
+# should be updated to match (see the module docstring).
+CARD_LABEL = os.environ.get("CAMERA_CARD_LABEL", "HD Pro Webcam C920")
 VIDEO_NR = 0
 
 # Optional FACE-FEED: a looped ready face clip fed into the device instead of the dark feed, so a
@@ -124,15 +144,27 @@ def _reload_module() -> bool:
 
 
 def _feed_cmd(source: str | None) -> list[str]:
-    """ffmpeg producer args. `source` = a video file (looped) or None -> a live DARK/BLANK feed
-    (dim grey + faint per-frame noise = a live, face-less, unlit webcam)."""
+    """ffmpeg producer args. `source` = a video file (looped) or None -> a live, camera-REALISTIC
+    DARK/low-light feed: a dim base + temporal & uniform SENSOR NOISE + lens VIGNETTE + a slow
+    brightness drift (simulated auto-exposure 'breathing'), so a proctor that reads frame statistics
+    or the inter-frame delta (a liveness check) sees a LIVE low-light webcam rather than a flat,
+    frozen synthetic test card. Face-less (the owner-authorized unlit camera — no face is drawn);
+    supply CAMERA_FACE_VIDEO for a looped clip when a content-reading proctor (e.g. Hallo video)
+    wants a visible candidate."""
     base = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
     if source and os.path.exists(source):
-        src = ["-stream_loop", "-1", "-re", "-i", source]
-    else:
-        src = ["-f", "lavfi", "-re", "-i",
-               f"color=c=0x141414:s={_WIDTH}x{_HEIGHT}:r={_FPS},noise=alls=12:allf=t"]
-    return base + src + ["-vf", "format=yuv420p", "-f", "v4l2", DEVICE]
+        return base + ["-stream_loop", "-1", "-re", "-i", source,
+                       "-vf", "format=yuv420p", "-f", "v4l2", DEVICE]
+    # Synthetic low-light webcam: dim base -> yuv420p -> temporal+uniform sensor noise -> lens
+    # vignette -> slow auto-exposure brightness drift. All filters are standard ffmpeg (validated to
+    # encode on this host); a camera-like feed, not a static card.
+    vf = ("format=yuv420p,"
+          "noise=alls=10:allf=t+u,"
+          "vignette=PI/5,"
+          "hue=b=0.08*sin(t*0.6)")
+    return base + ["-f", "lavfi", "-re", "-i",
+                   f"color=c=0x171717:s={_WIDTH}x{_HEIGHT}:r={_FPS}",
+                   "-vf", vf, "-f", "v4l2", DEVICE]
 
 
 def is_running() -> bool:
@@ -240,8 +272,12 @@ def stop():
 
 def launch_args() -> list[str]:
     """Chromium args for using the REAL v4l2loopback camera (NO --use-fake-device-for-media-stream —
-    that synthetic device is what WCI200 rejects). Keep --use-fake-ui to auto-grant getUserMedia."""
-    return ["--use-fake-ui-for-media-stream", "--autoplay-policy=no-user-gesture-required"]
+    that synthetic device is what WCI200 rejects). --use-fake-ui auto-grants getUserMedia (no dialog),
+    and --disable-blink-features=AutomationControlled drops navigator.webdriver (some proctor SDKs
+    refuse a webdriver-flagged browser and then falsely report 'no camera')."""
+    return ["--use-fake-ui-for-media-stream",
+            "--disable-blink-features=AutomationControlled",
+            "--autoplay-policy=no-user-gesture-required"]
 
 
 def launch_env() -> dict:

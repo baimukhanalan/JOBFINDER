@@ -32,10 +32,11 @@ of handing off to Harver (e.g. if the handoff can't reach Harver). For that case
 `answer_mcq` answer such a questionnaire TRUTHFULLY for the synthetic US persona via the pure
 `truthful_answer()` helper below (authorized-to-work → Yes, need-sponsorship → No, 18+/HS-diploma → Yes,
 willing/available → Yes, legal consent → affirmative, EEO/demographic → decline). A COGNITIVE /
-right-answer item with no truthful mapping returns `needs_human` — it is NEVER guessed, so the adapter
-can't false-complete a scored native questionnaire. This fallback is best-effort (not live-verified —
-every sampled sealed link handed off to Harver); `is_done` stays strict so it never marks «пройдено»
-on its own. The truthful policy mirrors `applier/strategies/taleo.TaleoStrategy._SCREENERS`.
+right-answer item has no truthful eligibility mapping, so `truthful_answer` returns it unmapped and
+`answer_mcq` ATTEMPTS it via the harvester's correct-answer solver chain (`answer_key.solve_one`);
+`is_done` stays strict so it never marks «пройдено» on its own. This fallback is best-effort (not
+live-verified — every sampled sealed link handed off to Harver). The truthful policy mirrors
+`applier/strategies/taleo.TaleoStrategy._SCREENERS`.
 """
 from __future__ import annotations
 
@@ -107,7 +108,8 @@ def truthful_answer(question: str, option_texts) -> dict:
     Returns {"index": int|None, "kind": str, "value": "yes"|"no"|"decline"|None}:
       * kind="truthful"      → `index` is the option to pick (Yes/No per the eligibility policy)
       * kind="decline"       → a demographic/EEO item; `index` is the non-disclosure option (or None)
-      * kind="needs_human"   → a cognitive/knowledge or unmapped item — NEVER guessed (index=None)
+      * kind="needs_human"   → a cognitive/knowledge or unmapped item: no truthful eligibility mapping
+                               (index=None); the caller attempts it via the solver chain
     """
     q = (question or "").strip()
     opts = [(t or "").strip() for t in (option_texts or [])]
@@ -137,7 +139,8 @@ def truthful_answer(question: str, option_texts) -> dict:
         idx = _first_match(opts, _OPT_NO_RE)
         return {"index": idx, "kind": "truthful", "value": "no"}
 
-    # 3) unmapped → cognitive/knowledge or an ambiguous screener: do NOT guess.
+    # 3) unmapped → cognitive/knowledge or an ambiguous screener: no truthful mapping (the caller's
+    #    solver chain handles it).
     return {"index": None, "kind": "needs_human", "value": None}
 
 
@@ -233,15 +236,36 @@ class TaleoAdapter(HarverAdapter):
         decision = truthful_answer(item.get("question", ""), opt_texts)
         pick = decision.get("index")
         if pick is None:
-            # cognitive / unmapped screener → NEVER guess. Log + refuse (the walk will try_skip/advance,
-            # and is_done stays strict so nothing false-completes).
-            logger.info("[taleo] native screener needs_human (kind=%s) q=%r — not guessing",
-                        decision.get("kind"), (item.get("question", "") or "")[:70])
-            return False
+            # cognitive / unmapped screener (no truthful eligibility mapping) → ATTEMPT it via the
+            # harvester's correct-answer solver chain (local model / subscription-CLI). If the solver
+            # can't answer it, refuse WITHOUT touching the page (the walk then try_skips/advances, and
+            # is_done stays strict so nothing false-completes).
+            pick = await self._solve_native(item.get("question", ""), opt_texts)
+            if pick is None:
+                logger.info("[taleo] native screener unsolved (kind=%s) q=%r — deferring to advance/skip",
+                            decision.get("kind"), (item.get("question", "") or "")[:70])
+                return False
+            logger.info("[taleo] native screener cognitive solve -> option %d/%d (%r)",
+                        pick, len(opt_texts), (opt_texts[pick] if pick < len(opt_texts) else "")[:40])
+            return await self._click_taleo_option(page, item, pick)
         logger.info("[taleo] native screener %s -> option %d/%d (%r)",
                     decision.get("value"), pick, len(opt_texts),
                     (opt_texts[pick] if pick < len(opt_texts) else "")[:40])
         return await self._click_taleo_option(page, item, pick)
+
+    async def _solve_native(self, question: str, opt_texts: list) -> int | None:
+        """Best-effort cognitive/knowledge solve for an unmapped native-Taleo screener via the
+        harvester's correct-answer solver (`answer_key.solve_one` → local model / subscription-CLI).
+        Returns a valid 0-based index or None (then the walk defers to try_skip/advance). Pure solver —
+        reads NO page, so a refusal never touches the browser."""
+        if len([o for o in (opt_texts or []) if (o or "").strip()]) < 2:
+            return None
+        try:
+            from backend.tools.assessment_harvester import answer_key
+            idx = await answer_key.solve_one(question, list(opt_texts))
+            return idx if isinstance(idx, int) and 0 <= idx < len(opt_texts) else None
+        except Exception:
+            return None
 
     async def _click_taleo_option(self, page, item: dict, index: int) -> bool:
         """Select the `index`-th option of the current native-Taleo group (radio via real click, or a

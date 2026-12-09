@@ -302,6 +302,61 @@ class AvatureStrategy(ApplyStrategy):
         await page.wait_for_timeout(200)
         return ok
 
+    @staticmethod
+    def _is_experience_ladder(t: str) -> bool:
+        """True for a 'how much / how many years of experience' ladder select (CSR / call center /
+        contact center / retail, or a general years-of-experience / supervisor one) that _screener_
+        answer scores strongest-first. These get the HIGHEST-believable-tier positional fallback;
+        a HEALTH/clinical experience select does NOT (it must stay a modest honest tier, never a
+        positional over-claim), and no generic/other select does."""
+        if re.search(r"health.?(related|care)|clinical|medical|patient", t):
+            return False
+        return bool(
+            re.search(r"experience.*(customer service|call center|contact center|retail|customer)"
+                      r"|(customer service|call center|contact center|retail)\s*"
+                      r"(environment|setting|industry|experience)"
+                      r"|(how (long|many years?)|years? (of|in)|length of).{0,30}"
+                      r"(customer service|call center|contact center)", t)
+            or re.search(r"(supervisor|leadership|management|managerial|team lead)\s*(or [a-z]+ )?experience"
+                         r"|experience.*(supervisor|leadership|manage|team lead)"
+                         r"|how (much|many years?).*experience|years of experience|total years", t))
+
+    async def _pick_strongest_experience(self, page: Page, label_key: str) -> bool:
+        """Positional last-resort for an experience ladder <select> whose option wording matched no
+        tier candidate: pick the real option naming the HIGHEST number of years (a '+' / 'more' /
+        'over' / 'at least' boost breaks a tie upward). Skips placeholders and no-experience/decline
+        options, and an already-answered select (so it never overwrites a deterministic pick)."""
+        info = await page.evaluate(
+            """([lbl])=>{const n=s=>(s||'').toLowerCase();
+              const bad=t=>!t||/select an option|select a |please select|prefer not|decline|no experience|none|do not have|n\\/a|not applicable|^no\\b/.test(n(t));
+              for(const l of document.querySelectorAll('label')){
+                if(!n(l.innerText).includes(lbl)) continue;
+                let el=l.getAttribute('for')?document.getElementById(l.getAttribute('for')):null;
+                if(!el||el.tagName!=='SELECT') el=(l.parentElement||document).querySelector('select');
+                if(!el||el.tagName!=='SELECT') continue;
+                if(el.value && !/select an option|select a |please select/.test(n(el.options[el.selectedIndex]&&el.options[el.selectedIndex].text))) return null;
+                const real=[...el.options].filter(o=>o.value && !bad(o.text));
+                if(!real.length) return null;
+                const score=o=>{const t=n(o.text);const nums=(t.match(/\\d+/g)||[]).map(Number);
+                  let m=nums.length?Math.max(...nums):0;
+                  if(/\\+|more|over|above|at least|greater|or more/.test(t)) m+=0.5; return m;};
+                let best=real[0]; for(const o of real) if(score(o)>score(best)) best=o;
+                el.setAttribute('data-jf','1'); return {value:best.value};
+              } return null;}""", [label_key.lower()])
+        if not info:
+            return False
+        try:
+            await page.select_option("select[data-jf='1']", value=info["value"])
+            ok = True
+        except Exception:
+            ok = False
+        try:
+            await page.eval_on_selector("select[data-jf='1']", "e=>e.removeAttribute('data-jf')")
+        except Exception:
+            pass
+        await page.wait_for_timeout(200)
+        return ok
+
     async def _fill_select2(self, page: Page, label_substr: str, values,
                             allow_first: bool = True) -> bool:
         """Fill a select2 autocomplete field (label contains label_substr): open it, type each
@@ -566,6 +621,15 @@ class AvatureStrategy(ApplyStrategy):
                     if await self._select_by_label(page, key, v):
                         done = True
                         break
+                # Last-resort for an EXPERIENCE/years ladder whose option wording matches NONE of
+                # the tier candidates. Maximus added a "...working in a call center environment?"
+                # select ~2026-12-08 whose options evade every hyphen/"+"-style candidate, so it
+                # stayed the LONE required-empty field -> Avature "please correct the" blocked EVERY
+                # submit (confirmed 15/39 -> 4/17 -> 0; the whole SHL-invite lever died). Pick the
+                # STRONGEST real option positionally (etalon: highest believable tier, consistent
+                # with the ~8-yr résumé). Gated to experience ladders only — never a generic select.
+                if not done and self._is_experience_ladder(label):
+                    done = await self._pick_strongest_experience(page, key)
             if not done:
                 await self._fill_select2(page, key, values or ["Native", "Fluent", "Advanced"],
                                          allow_first=is_prof)

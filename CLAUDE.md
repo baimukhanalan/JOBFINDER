@@ -545,8 +545,13 @@ does assessment".** **Concentrix is LIVE end-to-end** (create-account NO reCAPTC
   submission. Fills password×2, Terms, Yes/No screeners (`_SCREENERS`/`_answer_radio_screeners`), Country-dependent State,
   select2. `synth_persona` places the persona at the job's city. **When a Maximus lane goes clicked=0 with the form loading,
   DIAGNOSE by driving one fill + reading `report["unfilled"]` — a newly-REQUIRED step-1 screener is the usual cause** (Maximus
-  added "Were you referred by an existing employee?" → `_SCREENERS` answers `("referred by","No")`). Also drives the Transcom
-  probe (`apply.careers.transcom.com` host). Tests: `test_avature.py`.
+  added "Were you referred by an existing employee?" → `_SCREENERS` answers `("referred by","No")`). **clicked>0 but confirmed
+  LOW/0 with `blocked="please correct the"` + `unfilled=[]` = a step-3 "Job Screening Questions" SELECT whose options match no
+  `_screener_answer` tier candidate** (2026-12-08: Maximus added "...working in a call center environment?" alongside the existing
+  "...customer service environment?"; its option wording evaded every hyphen/"+"-style candidate so the native select stayed empty
+  → "please correct the" blocked EVERY submit, confirmed 15/39→4/17→0). Fix = `_pick_strongest_experience` positional fallback
+  (highest-years real option) gated by `_is_experience_ladder` (CSR/call-center/years ladders ONLY — health stays a modest tier,
+  generic selects never). Also drives the Transcom probe (`apply.careers.transcom.com` host). Tests: `test_avature.py`.
 - **Maximus SHL/OPQ auto-completion** (`tools/shl_assessment.py`) — the one fully-passable assessment. REAL headful browser
   (`DISPLAY=:98`+`sg mail`; SHL rejects headless). `run_intro(link,persona,*,complete_scored=)`; with `SHL_COMPLETE_SCORED`
   (SYNTHETIC only) → `answer_scored`. **HARD BOUNDARY: a COGNITIVE/KNOWLEDGE item is NEVER auto-solved** (`_is_ability_item`→

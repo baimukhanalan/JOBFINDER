@@ -224,3 +224,29 @@ def test_avature_live_sources_union(monkeypatch):
     assert mc.live_sources() == {"maximus"}
     monkeypatch.setattr(mc, "_read_verified_sources", lambda: {"transcom"})
     assert mc.live_sources() == {"maximus", "transcom"}
+
+
+# ---- experience-ladder positional fallback gate (regression 2026-12-08) -------
+# Maximus added a "...working in a call center environment?" required select whose options match
+# no tier candidate, so it stayed empty and "please correct the" blocked every submit. The highest-
+# tier positional fallback is gated to experience ladders ONLY — never health (over-claim) or a
+# generic select.
+
+def test_is_experience_ladder_matches_csr_and_years():
+    f = AvatureStrategy._is_experience_ladder
+    assert f("how much experience do you have working in a call center environment?")
+    assert f("how much experience do you have in a customer service environment? "
+             "this could include retail, call center, fast food, cashiering, etc.")
+    assert f("how much supervisor or leadership experience do you have?")
+    assert f("how many years of experience in a contact center do you have?")
+
+
+def test_is_experience_ladder_excludes_health_and_generic():
+    f = AvatureStrategy._is_experience_ladder
+    # health/clinical experience stays a modest honest tier — never the positional 'highest'
+    assert not f("how much experience do you have in a clinical setting?")
+    assert not f("how much experience do you have in a health-related environment?")
+    # non-experience selects never get the positional fallback
+    assert not f("what is the highest level of education you have achieved?")
+    assert not f("do you currently reside in the state of texas and within 70 miles of austin?")
+    assert not f("are you willing and able to report onsite on day 1 for equipment training?")

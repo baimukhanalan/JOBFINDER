@@ -237,6 +237,15 @@ class PhenomStrategy(OracleORCStrategy):
                 await self._tick_required_checkboxes(page)
             except Exception:
                 pass
+            # Clear a TrustArc cookie-consent overlay (.truste_overlay / #truste-consent-track) that
+            # floats over the page and INTERCEPTS the Submit click (the live stall: the submit timed
+            # out 806× on '<div class="truste_overlay"> intercepts pointer events'). Done HERE, before
+            # the Country/State re-commit, so the overlay is gone yet the native selects stay the last
+            # DOM op before the click.
+            try:
+                await self._dismiss_trustarc(page)
+            except Exception:
+                pass
             # Re-commit Country + State via real select_options IMMEDIATELY before the submit click —
             # the checkbox ticking / scroll above can drop Conduent's validation flags, and its
             # validation accepts ONLY a real select_option (not a JS set), so commit both last, with
@@ -773,6 +782,82 @@ class PhenomStrategy(OracleORCStrategy):
                     break
             except Exception:
                 continue
+
+    async def _dismiss_cookie_banner(self, page: Page) -> None:
+        """Conduent's Phenom career site raises a TrustArc consent overlay (NOT the OneTrust/Oracle
+        banner the parent handles) that covers the page + intercepts the Submit click. Run the
+        inherited Oracle/OneTrust dismissal first, then the TrustArc one."""
+        try:
+            await super()._dismiss_cookie_banner(page)
+        except Exception:
+            pass
+        await self._dismiss_trustarc(page)
+
+    async def _dismiss_trustarc(self, page: Page) -> None:
+        """Clear a TrustArc cookie-consent banner. On Conduent's Phenom site this renders a
+        `<div class="truste_overlay">` (usually with `.truste_box_overlay`/`.truste_popframe` +
+        `#truste-consent-track`, sometimes inside an iframe) that sits over the form and INTERCEPTS
+        the final Submit click — the live stall was `Page.click: Timeout 8000ms … <div
+        class="truste_overlay"> intercepts pointer events` (806×), which the OneTrust/Oracle
+        `_dismiss_cookie_banner` never matched. FIRST click a real TrustArc accept control (inline
+        AND inside the consent iframe); if the overlay still blocks, hide/remove the blocking
+        containers via JS so pointer events reach the form. Best-effort — never raises."""
+        _BTN_SELECTORS = ("#truste-consent-button", ".truste-button2",
+                          "#truste-consent-track button", ".trustarc-banner button", "a.call")
+        _BTN_TEXTS = ("Accept All", "Accept Cookies", "Accept Cookie", "I Agree", "Agree", "Accept")
+
+        async def _click_in(scope) -> bool:
+            for sel in _BTN_SELECTORS:
+                try:
+                    b = scope.locator(sel).first
+                    if await b.count() and await b.is_visible(timeout=400):
+                        await b.click(timeout=1500)
+                        await page.wait_for_timeout(300)
+                        return True
+                except Exception:
+                    continue
+            for txt in _BTN_TEXTS:
+                try:
+                    b = scope.get_by_role("button", name=re.compile(re.escape(txt), re.I)).first
+                    if await b.count() and await b.is_visible(timeout=400):
+                        await b.click(timeout=1500)
+                        await page.wait_for_timeout(300)
+                        return True
+                except Exception:
+                    continue
+            return False
+
+        try:
+            if await _click_in(page):
+                return
+        except Exception:
+            pass
+        # the accept control usually lives in a TrustArc consent IFRAME — click it inside the frame
+        try:
+            for fr in page.frames:
+                if fr is page.main_frame:
+                    continue
+                hay = ((fr.url or "") + " " + (fr.name or "")).lower()
+                if not any(k in hay for k in ("trustarc", "truste", "consent-track", "consent_pref")):
+                    continue
+                try:
+                    if await _click_in(fr):
+                        return
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        # FALLBACK: the overlay still intercepts pointer events → hide + remove the blocking
+        # containers so the Submit click lands (TrustArc's own JS normally removes these on Accept).
+        try:
+            await page.evaluate(
+                """()=>{for(const s of ['.truste_overlay','.truste_box_overlay','.truste_popframe',
+                      '#truste-consent-track','.trustarc-banner','#consent_blackbar','.truste-overlay']){
+                    for(const e of document.querySelectorAll(s)){try{
+                      e.style.display='none';e.style.pointerEvents='none';e.style.visibility='hidden';
+                      e.remove();}catch(_){}}}}""")
+        except Exception:
+            pass
 
     async def _phenom_apply_handoff(self, page: Page) -> None:
         """Click the Phenom "Apply" button (HVH guest apply). Phenom marks the control with a

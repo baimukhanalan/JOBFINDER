@@ -5,6 +5,8 @@ sub-families, the per-ATS advance gates (must be OFF by default so a plain fill 
 side-effect-free), the byte-identical stock-Workday fallback for non-Humana hosts,
 strategy registration/order, and that the Conduent path reuses Oracle's truthful screeners.
 """
+import asyncio
+
 import pytest
 
 from backend.applier.runner import STRATEGIES, _pick_strategy
@@ -232,3 +234,88 @@ def test_phenom_inherits_truthful_screeners():
     assert A("are you at least 18 years of age?", {}) == ["Yes"]
     # an unrecognized/behavioral prompt is left for the human, never guessed
     assert A("describe a time you resolved a conflict", {}) is None
+
+
+# ---- TrustArc consent overlay dismissal (the Conduent submit-click unblocker) --------------------
+# A DOM fixture test (headless Playwright, no network / no :98 display): a `.truste_overlay` floats
+# over a Submit button and intercepts the click (the 806× live stall). `_dismiss_trustarc` must
+# clear it — by clicking the real TrustArc Accept control when present, else by removing the overlay
+# — so the previously-covered Submit becomes clickable.
+
+try:
+    from playwright.async_api import async_playwright          # noqa: E402
+    _HAS_PW = True
+except Exception:                                              # pragma: no cover
+    _HAS_PW = False
+
+_needs_pw = pytest.mark.skipif(not _HAS_PW, reason="playwright not installed")
+
+
+async def _run_trustarc(html: str) -> dict:
+    """set_content `html`, run PhenomStrategy._dismiss_trustarc, then read back whether the overlay
+    is still blocking, whether a real Accept control was clicked, and whether the covered Submit
+    button now receives a click."""
+    pw = await async_playwright().start()
+    try:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            await page.set_content(html, wait_until="domcontentloaded")
+            await PhenomStrategy()._dismiss_trustarc(page)
+            overlay_blocking = await page.evaluate(
+                "()=>{const e=document.querySelector('.truste_overlay');"
+                "if(!e) return false; const s=getComputedStyle(e);"
+                "return s.display!=='none' && s.visibility!=='hidden';}")
+            accepted = await page.evaluate("()=>!!window.__accepted")
+            submit_ok = True
+            try:
+                await page.click("#real-submit", timeout=2500)
+            except Exception:
+                submit_ok = False
+            submit_fired = await page.evaluate("()=>!!window.__submit")
+            return {"overlay_blocking": overlay_blocking, "accepted": accepted,
+                    "submit_ok": submit_ok, "submit_fired": submit_fired}
+        finally:
+            await browser.close()
+    finally:
+        await pw.stop()
+
+
+@_needs_pw
+def test_trustarc_overlay_removed_so_submit_is_clickable():
+    # No accept control present → the JS fallback must hide/remove the blocking containers.
+    html = """
+    <html><body>
+      <button id="real-submit" onclick="window.__submit=true">Submit</button>
+      <div class="truste_overlay"
+           style="position:fixed;inset:0;width:100vw;height:100vh;z-index:99999;background:rgba(0,0,0,.4)"></div>
+      <div class="truste_box_overlay" style="position:fixed;inset:0;z-index:99998"></div>
+      <div id="truste-consent-track"
+           style="position:fixed;bottom:0;left:0;right:0;height:140px;z-index:100000"></div>
+    </body></html>
+    """
+    r = asyncio.run(_run_trustarc(html))
+    assert r["overlay_blocking"] is False          # the .truste_overlay no longer blocks
+    assert r["submit_ok"] and r["submit_fired"]     # the covered Submit now receives the click
+
+
+@_needs_pw
+def test_trustarc_accept_control_is_clicked():
+    # A real TrustArc Accept control present → it must be CLICKED (not just hidden); its own handler
+    # tears the overlay down, exactly as TrustArc does live on Accept.
+    html = """
+    <html><body>
+      <button id="real-submit" onclick="window.__submit=true">Submit</button>
+      <div class="truste_overlay" style="position:fixed;inset:0;z-index:99999"></div>
+      <div id="truste-consent-track"
+           style="position:fixed;bottom:0;left:0;right:0;height:140px;z-index:100000">
+        <button id="truste-consent-button" class="truste-button2"
+                onclick="window.__accepted=true;for(const s of ['.truste_overlay','#truste-consent-track'])
+                         for(const e of document.querySelectorAll(s)) e.remove();">Accept All</button>
+      </div>
+    </body></html>
+    """
+    r = asyncio.run(_run_trustarc(html))
+    assert r["accepted"] is True                    # the Accept control was really clicked
+    assert r["overlay_blocking"] is False           # its handler removed the overlay
+    assert r["submit_ok"] and r["submit_fired"]     # and Submit is now reachable

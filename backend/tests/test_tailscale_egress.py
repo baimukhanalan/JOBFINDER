@@ -243,7 +243,6 @@ def test_check_reports_egress_per_slot(tmp_path, monkeypatch):
 
 def test_proxy_pool_merges_the_bridge(tmp_path, monkeypatch):
     from backend.tools import mobile_proxy, proxy_pool
-    monkeypatch.setattr(proxy_pool, "_RES_COUNT", 0)                 # no chisel loopback slots
     proxy_pool._res_cache.update(ts=0.0, slots=[])
     monkeypatch.setattr(mobile_proxy, "live_servers", lambda: [])
     monkeypatch.setattr(te, "live_socks", lambda: ["socks5://127.0.0.1:10800", "socks5://127.0.0.1:10801"])

@@ -21,7 +21,6 @@ Cursor persists so round-robin survives process restarts.
 import asyncio
 import json
 import logging
-import socket
 import threading
 import time
 from pathlib import Path
@@ -33,43 +32,44 @@ logger = logging.getLogger(__name__)
 _STORE = Path(__file__).resolve().parents[1] / "data" / "proxies.json"
 _LOCK = threading.Lock()
 
-# The owner's home machines, each reverse-tunnelled to the server (chisel over 443/WSS) as a
-# RESIDENTIAL egress on a loopback SLOT in 127.0.0.1:8120..8129 (one per connected machine; see
-# backend/tools/residential_proxy/). Each slot is a no-auth SOCKS5 proxy (chisel reverse socks).
-# We TCP-probe the whole range (cached) and, when any slot is up, PREFER residential over the
-# datacenter Bright Data pool so blocked ATSes (Teleperformance/iCIMS, Kelly/Akamai, reCAPTCHA-
-# Greenhouse) see a home IP — round-robining across ALL live slots so several laptops share load and
-# a dropped one stops being used. No auth (reachable only via the tunnels; Playwright accepts a
-# no-auth loopback SOCKS5). When zero slots are up, next_proxy() falls back to the Bright Data pool.
-_RES_HOST = "127.0.0.1"
-_RES_BASE, _RES_COUNT = 8120, 10
+# Residential egress SLOTS = the owner's phones, surfaced through two LIVE-CONFIRMED sources:
+#   - mobile_proxy.live_servers()   — a phone running a SOCKS server itself (Android), TCP-confirmed,
+#                                     [] when the pool is disabled.
+#   - tailscale_egress.live_socks() — a phone that is a Tailscale EXIT NODE, bridged to a local
+#                                     127.0.0.1 SOCKS slot (running + tcp_alive only), [] when disabled.
+# residential_slots() is the UNION of those two. It NO LONGER fabricates slots from a static loopback
+# port range: the old chisel 8120..8129 slots ACCEPTED TCP but FAILED on actual use
+# (net::ERR_SOCKS_CONNECTION_FAILED), so a bare TCP-probe handed out DEAD egresses that every
+# residential consumer (next_proxy, apply_slots, SHL's _shl_proxy) then kept selecting and failing on
+# (the SHL stall: every invite burned all 6 attempts on 8120/8121 while the only live slot was 10800).
+# Only a slot with a CONFIRMED-live backing is emitted; when none are up the list is empty and callers
+# fall back to the Bright Data pool / DIRECT (they already treat an empty list that way).
 _res_cache = {"ts": 0.0, "slots": []}
 _res_cursor = 0
 
 
 def residential_slots() -> list[str]:
-    """The live residential slot proxy servers (one per connected machine). Cached ~8s so
-    next_proxy() can consult it per fill without probing 10 ports each time."""
+    """The live residential egress slots, each with a CONFIRMED-live backing — the UNION of the
+    SOCKS-serving phones (mobile_proxy.live_servers(), TCP-confirmed) and the Tailscale exit-node
+    bridge slots (tailscale_egress.live_socks(), running + tcp_alive). Cached ~8s so next_proxy()
+    can consult it per fill. Emits NOTHING when neither source has a live slot (callers then fall
+    back to the Bright Data pool / DIRECT); it deliberately does NOT fabricate static loopback slots
+    from a port range, since those accepted TCP yet failed on use and every consumer kept picking a
+    dead egress."""
     now = time.time()
     if now - _res_cache["ts"] < 8:
         return _res_cache["slots"]
-    live = []
-    for port in range(_RES_BASE, _RES_BASE + _RES_COUNT):
-        try:
-            socket.create_connection((_RES_HOST, port), timeout=0.4).close()
-            live.append(f"socks5://{_RES_HOST}:{port}")
-        except Exception:
-            pass
-    # + the owner's PHONE over the Tailscale tailnet (backend/tools/mobile_proxy.py): the same
-    # residential preference, no chisel binary needed. Only when enabled + answering TCP.
+    live: list[str] = []
+    # Phones running a SOCKS server themselves (Android) — live_servers() returns only the ones
+    # answering TCP right now, and [] when the pool is disabled.
     try:
         from backend.tools import mobile_proxy
         live.extend(s for s in mobile_proxy.live_servers() if s not in live)
     except Exception:
         pass
-    # + phones that are Tailscale EXIT NODES (iPhone/Android): a per-phone userspace tailscaled
-    # exposes a local 127.0.0.1 SOCKS bridge (backend/tools/tailscale_egress.py) egressing via the
-    # phone. Same residential preference; strictly additive + fail-safe (a raise must not break fills).
+    # Phones that are Tailscale EXIT NODES (iPhone/Android), each bridged to a local 127.0.0.1 SOCKS
+    # slot — live_socks() returns only running + tcp_alive slots (and [] when disabled). Strictly
+    # additive + fail-safe (a raise must not break fills).
     try:
         from backend.tools import tailscale_egress
         live.extend(s for s in tailscale_egress.live_socks() if s not in live)

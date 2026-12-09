@@ -789,7 +789,7 @@ class AvatureStrategy(ApplyStrategy):
     def _screener_answer(t: str, facts: dict):
         """Deterministic, truthful answer candidates for a job screener question (lowercased
         label). Returns an ordered list of option-text candidates, or None to leave it."""
-        if re.search(r"acknowledge|i certif|certifying|attest|accuracy and complete", t):
+        if re.search(r"acknowledg|i certif|certifying|attest|accuracy and complete", t):
             # Usually a checkbox (_tick_acknowledge handles it); on some forms it's a SELECT
             # ("Select an option") — pick the affirmative certification option.
             return ["I acknowledge", "I certify", "I agree", "I understand", "I accept",

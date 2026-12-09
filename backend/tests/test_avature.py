@@ -241,6 +241,18 @@ def test_is_experience_ladder_matches_csr_and_years():
     assert f("how many years of experience in a contact center do you have?")
 
 
+def test_screener_answer_acknowledge_stem():
+    # Maximus McAllen posting phrases the required federal-clearance ack select as "...you are
+    # ACKNOWLEDGING this requirement" — the `acknowledge` regex missed the -ing/-ement forms, so the
+    # select stayed empty and blocked submit. The `acknowledg` stem matches all forms -> affirmative.
+    f = AvatureStrategy._screener_answer
+    for lbl in ("by checking the box below you are acknowledging this requirement.",
+                "please provide your acknowledgement of this policy.",
+                "i acknowledge the accuracy and completeness of my application."):
+        ans = f(lbl, {})
+        assert ans and ans[0].lower().startswith("i acknowledge"), (lbl, ans)
+
+
 def test_is_experience_ladder_excludes_health_and_generic():
     f = AvatureStrategy._is_experience_ladder
     # health/clinical experience stays a modest honest tier — never the positional 'highest'

@@ -77,6 +77,22 @@ NOPECHA = os.getenv("ICIMS_NOPECHA", "1").strip().lower() in ("1", "true", "yes"
 # extension solves captchas, so the bot auto-advances.
 RELAY_DRIVE = os.getenv("ICIMS_RELAY_DRIVE", "0").strip().lower() in ("1", "true", "yes", "on")
 
+# ICIMS_STEALTH=1 (default OFF): apply the repo's proven anti-automation browser posture to the TP
+# headful drive — the SAME stack that drops Ashby's reCAPTCHA-v3 risk score (applier/browser.py +
+# copilot.py): real Google Chrome channel (authentic TLS/JA3, vs patchright's bundled Chromium — a
+# JA3 tell), the --enable-automation switch dropped, blink AutomationControlled off, the WebRTC
+# real-IP leak closed, and the applier.browser._STEALTH init script (webdriver/chrome/plugins +
+# a real-GPU WebGL that overrides Xvfb's SwiftShader "headless" tell). The HYPOTHESIS under test:
+# hCaptcha's interactive challenge is driven by a behavioural RISK SCORE, so this posture may drop
+# it to an invisible/passive pass WITHOUT the paid NopeCHA solver. Additive + OFF by default, so
+# the live NopeCHA cron launch is byte-identical.
+ICIMS_STEALTH = os.getenv("ICIMS_STEALTH", "0").strip().lower() in ("1", "true", "yes", "on")
+# ICIMS_HUMANIZE=1 (default OFF): behavioural signal before the register-wall hCaptcha — warm the
+# session (a real referrer/cookie trail) before the job page, type the email with REAL keystrokes
+# (filler.human_type), and travel the cursor along a curved path + dwell before the gated Next
+# click. hCaptcha scores interaction + mouse entropy; this mirrors copilot._human_dwell/_warm_session.
+ICIMS_HUMANIZE = os.getenv("ICIMS_HUMANIZE", "0").strip().lower() in ("1", "true", "yes", "on")
+
 # Teleperformance US remote-hire allow-list (38 states), confirmed verbatim on two live postings
 # (recon 2026-08-31). The synthetic persona's claimed residence MUST be one of these. Excluded:
 # AK CA CO CT HI MA NH NY OR RI VT WA + DC/territories. The live dropdown we capture is the
@@ -1037,6 +1053,67 @@ async def _is_dead_search_page(page) -> bool:
     return False
 
 
+async def _warm_session_tp(page) -> None:
+    """Warm the session before the posting: a Google consent + a 'teleperformance careers' search +
+    the TP careers root, so the context carries cookies + a navigation trail when the register-wall
+    hCaptcha scores it (a cold, history-less context scores low regardless of IP). Bounded, never raises.
+    Mirrors copilot._warm_session (that path is Ashby-specific; this is the TP equivalent)."""
+    import random
+    try:
+        await page.goto("https://www.google.com/", wait_until="domcontentloaded", timeout=25000)
+        await page.wait_for_timeout(random.randint(1200, 2200))
+        for sel in ('button:has-text("Accept all")', 'button:has-text("I agree")',
+                    'button#L2AGLb', 'button:has-text("Reject all")'):
+            try:
+                b = page.locator(sel).first
+                if await b.count() and await b.is_visible(timeout=800):
+                    await b.click(timeout=2000)
+                    break
+            except Exception:
+                continue
+        try:
+            box = page.locator('textarea[name="q"], input[name="q"]').first
+            await box.click(timeout=3000)
+            await page.keyboard.type("teleperformance careers remote", delay=random.randint(70, 140))
+            await page.wait_for_timeout(random.randint(600, 1200))
+            await page.keyboard.press("Enter")
+            await page.wait_for_timeout(random.randint(2500, 4000))
+            await page.mouse.wheel(0, random.randint(300, 900))
+            await page.wait_for_timeout(random.randint(800, 1600))
+        except Exception:
+            pass
+        try:
+            await page.goto("https://www.tp.com/careers", wait_until="domcontentloaded", timeout=30000)
+            await page.wait_for_timeout(random.randint(2000, 3500))
+            await page.mouse.wheel(0, random.randint(300, 800))
+            await page.wait_for_timeout(random.randint(700, 1500))
+        except Exception:
+            pass
+        print("[session warmed (google + tp careers)]", flush=True)
+    except Exception:
+        pass
+
+
+async def _human_dwell_tp(page) -> None:
+    """A few seconds of human-looking cursor travel + a pause (no click) on the register wall, so the
+    hCaptcha token minted on the first advance carries real pointer entropy + dwell. Mirrors
+    copilot._human_dwell. Never raises."""
+    import random
+
+    from backend.applier import filler as _filler
+    cur = (random.randint(200, 900), random.randint(150, 500))
+    for _ in range(random.randint(2, 3)):
+        nxt = (random.randint(150, 1000), random.randint(150, 700))
+        try:
+            await _filler.human_mouse_path(page, cur, nxt)
+        except Exception:
+            pass
+        cur = nxt
+        await page.wait_for_timeout(random.randint(250, 700))
+    await page.wait_for_timeout(random.randint(4000, 7000))
+    print("[pre-captcha human dwell done]", flush=True)
+
+
 async def run(job_id: int, url: str | None = None, keep_minutes: int = 20, reuse: bool = True) -> None:
     from patchright.async_api import async_playwright
 
@@ -1073,13 +1150,46 @@ async def run(job_id: int, url: str | None = None, keep_minutes: int = 20, reuse
     async with async_playwright() as pw:
         _lk = dict(headless=False, channel="chromium", no_viewport=True, locale="en-US",
                    timezone_id="America/New_York", args=["--start-maximized"] + _ext_args)
+        if ICIMS_STEALTH:
+            # real Chrome (authentic TLS/JA3) + the anti-automation launch flags. channel falls back
+            # to chromium below if the real-Chrome launch fails. Keep the authentic Chrome UA — the
+            # _STEALTH init script (injected after launch) re-pins platform to match on this host.
+            _lk["channel"] = "chrome"
+            _lk["ignore_default_args"] = ["--enable-automation"]
+            _lk["args"] = _lk["args"] + [
+                "--disable-blink-features=AutomationControlled",
+                "--disable-features=IsolateOrigins,site-per-process",
+                # close the WebRTC real-IP leak (matters when a residential proxy is in play — a srflx
+                # candidate otherwise reflects the DC IP). The non-`force-` spelling is the one Chrome honors.
+                "--webrtc-ip-handling-policy=disable_non_proxied_udp"]
         _px = _egress_proxy(pf.get("email", ""))
         if _px:
             _lk["proxy"] = _px
             print(f"[proxy: {_px['server']} (opt-in residential egress)]", flush=True)
         else:
             print("[proxy: DIRECT (default; NopeCHA solves the captcha regardless of IP)]", flush=True)
-        ctx = await pw.chromium.launch_persistent_context(STEALTH_PROFILE, **_lk)
+        try:
+            ctx = await pw.chromium.launch_persistent_context(STEALTH_PROFILE, **_lk)
+        except Exception as _exc:
+            if _lk.get("channel") == "chrome":
+                print(f"[ICIMS_STEALTH: real Chrome launch failed ({type(_exc).__name__}) — bundled chromium]"[:140],
+                      flush=True)
+                _lk["channel"] = "chromium"
+                ctx = await pw.chromium.launch_persistent_context(STEALTH_PROFILE, **_lk)
+            else:
+                raise
+        if ICIMS_STEALTH:
+            try:
+                from backend.applier.browser import _STEALTH
+                await ctx.add_init_script(_STEALTH)
+                # _STEALTH pins navigator.platform=MacIntel; on this Linux host the real-Chrome UA is
+                # Linux, so re-assert Linux to keep UA/platform coherent (copilot._new_ctx does the same).
+                await ctx.add_init_script(
+                    "Object.defineProperty(navigator,'platform',{get:()=>'Linux x86_64'});")
+                print(f"[ICIMS_STEALTH ON: channel={_lk.get('channel')} + anti-automation args + "
+                      f"_STEALTH init + webrtc-leak-off]", flush=True)
+            except Exception as _e:
+                print(f"[ICIMS_STEALTH init-script failed: {type(_e).__name__}: {_e}]"[:120], flush=True)
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
         # DIAGNOSTIC: log iCIMS dependent-dropdown / typeahead AJAX so we can SEE whether the
         # Country->State load actually fires and what it returns (status). Cheap, url+status only.
@@ -1153,6 +1263,15 @@ async def run(job_id: int, url: str | None = None, keep_minutes: int = 20, reuse
             code_shown = False
             NOVNC = "https://jobs.systeam.kz/vnc/vnc.html?path=vnc/websockify&autoconnect=true&resize=scale"
 
+            # 0) warm the session like a person arriving at the posting (ICIMS_HUMANIZE): a Google
+            #    consent + search + the TP careers root give the context a cookie/history trail before
+            #    the register-wall hCaptcha reads its behavioural signals. Best-effort, bounded.
+            if ICIMS_HUMANIZE:
+                try:
+                    await _warm_session_tp(page)
+                except Exception as e:
+                    print(f"[warm skipped: {type(e).__name__}: {e}]"[:120], flush=True)
+
             # 1) job page — beat the WAF (stealth), wait for the Welcome/Apply to render (slow
             #    through the residential proxy; don't act before the iframe exists).
             await page.goto(job_url, wait_until="domcontentloaded", timeout=90000)
@@ -1194,16 +1313,35 @@ async def run(job_id: int, url: str | None = None, keep_minutes: int = 20, reuse
                 page, lambda f: f.locator('input[type=email], #email, input[name="css_loginName"]'), 50)
             if em and fr:
                 try:
-                    await em.fill(pf["email"], timeout=5000)
+                    typed = False
+                    if ICIMS_HUMANIZE:
+                        # REAL keystrokes so hCaptcha's passive behavioural signals see human typing
+                        # (filler.human_type verifies value==text; falls back to .fill on a miss).
+                        try:
+                            from backend.applier import filler as _filler
+                            typed = await _filler.human_type(page, em, pf["email"])
+                        except Exception:
+                            typed = False
+                    if not typed:
+                        await em.fill(pf["email"], timeout=5000)
                     cbs = fr.locator('input[type=checkbox]')
                     for i in range(await cbs.count()):
                         try:
                             await cbs.nth(i).check(timeout=1500)
                         except Exception:
                             pass
-                    print(f"[pre-filled email {pf['email']} + privacy]", flush=True)
+                    print(f"[pre-filled email {pf['email']} + privacy%s]" % (" [human]" if typed else ""),
+                          flush=True)
                 except Exception as e:
                     print(f"[email prefill: {type(e).__name__}: {e}]"[:120], flush=True)
+            # Behavioural dwell BEFORE the gated Next click (ICIMS_HUMANIZE): a curved cursor path +
+            # a pause, so the hCaptcha token minted on the first advance carries real mouse entropy +
+            # interaction time rather than the zero-interaction signature of an instant automated click.
+            if ICIMS_HUMANIZE:
+                try:
+                    await _human_dwell_tp(page)
+                except Exception as e:
+                    print(f"[dwell skipped: {type(e).__name__}: {e}]"[:120], flush=True)
             await _capture(page, "after_apply", recon_dir, recon, idx)
 
             # FAST-FAIL #2: Apply led nowhere (no email/register form + a search/expired page) → bail.

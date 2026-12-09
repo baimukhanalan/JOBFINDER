@@ -78,6 +78,40 @@ _DECLINE_RE = re.compile(
     r"prefer not to (answer|say|disclose)|do not wish to (answer|disclose)|"
     r"i choose not|decline to (answer|self)", re.I)
 
+# A DEAD SHL link: the emailed autologin token is EXPIRED (they die in ~a day) or the single-use
+# link was already CONSUMED. The TalentCentral SPA routes to `#/link-expired` or renders one of
+# these notices. There is NO way forward from such a page, so it is TERMINAL — the caller skips it
+# after ONE attempt instead of burning a headful browser `max_retries` times (mirrors the Sutherland
+# supervisor's `#/link-expired` single-pass skip). A FRESH valid link never dwells on this page, so
+# matching here can never short-circuit a real drive.
+_EXPIRED_RE = re.compile(
+    r"link[\s-]?expired|"
+    r"(this |the |your )?(link|invitation|invite|assessment|session|access|url|token) "
+    r"(has |is |been |was )?(expired|no longer (valid|available|active)|not (valid|available|active)|"
+    r"invalid|already (been )?(used|consumed|redeemed))|"
+    r"no longer (valid|available|active)|invalid (or expired )?(link|invitation|token)|"
+    r"this (link|invitation|url) (has been|was) (used|consumed|deactivated)", re.I)
+
+
+def _is_dead_landing(text: str, url: str) -> bool:
+    """Decide whether a page with NO forward control and NO answer-widgets is a TERMINAL dead/
+    expired/consumed-link landing (skip after one attempt) vs a transient not-yet-hydrated SPA
+    (blank/spinner — slow egress — worth a retry on a fresh browser). True when the SHL expired-
+    token notice shows (text or the `#/link-expired` route), OR the page rendered substantial
+    content yet still offers no way forward — a state a FRESH valid link never reaches (every real
+    SHL step carries a Next/Continue/Start or answer-widgets). A nearly-empty body (SPA still
+    loading / egress slow) returns False so the caller keeps retrying it."""
+    low = (text or "").lower()
+    if _EXPIRED_RE.search(low) or "link-expired" in (url or "").lower():
+        return True
+    stripped = re.sub(r"\s+", " ", low).strip()
+    if len(stripped) < 60:
+        return False  # blank / spinner → SPA not hydrated → transient, keep retrying
+    if stripped in ("loading", "loading...", "please wait", "please wait...", "just a moment",
+                    "just a moment..."):
+        return False  # a bare loading indicator → still hydrating → transient
+    return True  # real content, no forward path → dead flow
+
 
 async def _dismiss_cookies(page):
     for name in ("OK", "Allow All Cookies", "Accept All Cookies", "Accept All", "Accept"):
@@ -1105,6 +1139,15 @@ async def run_intro(link: str, persona: dict | None = None, *, page=None,
                 result["status"] = "completed"
                 result["note"] = "already completed (overview shows 0 assessments left)"
                 return result
+            # DEAD / CONSUMED LINK (definitive signal): the SHL autologin token died (links expire in
+            # ~a day and are single-use) → the SPA routes to `#/link-expired` or shows a "no longer
+            # valid/available" notice. This is TERMINAL — there is no way forward — so STOP now and let
+            # the runner skip it after ONE attempt instead of retrying a dead link 6×. (A fresh valid
+            # link never renders this, so this can't short-circuit a real drive.)
+            if _EXPIRED_RE.search(text) or "link-expired" in (page.url or "").lower():
+                result["status"] = "link_expired"
+                result["note"] = "SHL link expired/consumed — no forward path (terminal, 1-shot skip)"
+                return result
             # Already inside the OPQ item player? A RESUMED session lands directly on an item (its
             # option labels are `label.question-answer-label`, not counted answer-widgets, and its
             # text needn't match `_SCORED_RE`), so hand off on the labels themselves.
@@ -1139,8 +1182,12 @@ async def run_intro(link: str, persona: dict | None = None, *, page=None,
                         await fwd.click(timeout=3000)
                         await page.wait_for_timeout(5000)
                         continue
-                    result["status"] = "stuck"
-                    result["note"] = "background page had no forward control"
+                    if _is_dead_landing(text, page.url):
+                        result["status"] = "link_expired"
+                        result["note"] = "background page has no forward path — dead/expired link (1-shot skip)"
+                    else:
+                        result["status"] = "stuck"
+                        result["note"] = "background page had no forward control"
                     return result
                 return await _reached_scored(
                     "reached a question page (has answer fields, not background) — left for a human")
@@ -1151,8 +1198,12 @@ async def run_intro(link: str, persona: dict | None = None, *, page=None,
                 await fwd.click(timeout=3000)
                 await page.wait_for_timeout(5000)
                 continue
-            result["status"] = "stuck"
-            result["note"] = "landing page had no forward control"
+            if _is_dead_landing(text, page.url):
+                result["status"] = "link_expired"
+                result["note"] = "landing page has no forward path — dead/expired/consumed link (1-shot skip)"
+            else:
+                result["status"] = "stuck"
+                result["note"] = "landing page had no forward control"
             return result
         result["status"] = "stuck"; result["note"] = "max_steps reached"
         return result

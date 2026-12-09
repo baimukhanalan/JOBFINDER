@@ -101,12 +101,14 @@ def discover_invites() -> list[tuple[str, str]]:
     return out
 
 
-_TERMINAL = ("completed", "needs_human")
+_TERMINAL = ("completed", "needs_human", "link-expired")
 
 
 def pending_invites() -> list[tuple[str, str]]:
     """Invites not yet in a terminal state. 'incomplete:*' is terminal too (run_one already retried
-    it MAX_RETRIES times) so a drain loop can't spin on it forever; clear its state to retry."""
+    it MAX_RETRIES times) so a drain loop can't spin on it forever; clear its state to retry.
+    'link-expired' is terminal from the FIRST attempt — a dead/consumed SHL autologin token has no
+    forward path, so retrying it just burns headful browsers; it is never re-driven."""
     state = _load_state()
 
     def done(link: str) -> bool:
@@ -191,7 +193,8 @@ async def run_one(name: str, link: str, *, max_retries: int = 6) -> str:
                         (res.get("note", "") or "")[:70])
             # Only a real completion signal marks done; never let a stale/overview page override a
             # needs_human (ability item) or an error into a false "completed".
-            done = last == "completed" or (last != "needs_human" and await _already_done(pg))
+            done = last == "completed" or (
+                last not in ("needs_human", "link_expired") and await _already_done(pg))
             await b.close()
         if done:
             _mark(link, "completed")
@@ -202,6 +205,14 @@ async def run_one(name: str, link: str, *, max_retries: int = 6) -> str:
             _mark(link, "needs_human")
             logger.info("[%s] NEEDS_HUMAN (%s)", name, res.get("note", "")[:60])
             return "needs_human"
+        if last == "link_expired":
+            # A dead/expired/consumed SHL autologin token lands on the same no-forward-path page every
+            # time, so retrying it just burns a headful browser per attempt. Record it terminal and
+            # SKIP after this FIRST attempt (like the Sutherland supervisor's link-expired one-pass skip).
+            _mark(link, "link-expired")
+            logger.info("[%s] LINK-EXPIRED — dead SHL token, 1-shot skip (%s)",
+                        name, (res.get("note", "") or "")[:60])
+            return "link-expired"
         await asyncio.sleep(3)  # resume/retry a transient stall on a fresh browser
     _mark(link, f"incomplete:{last}")
     logger.info("[%s] gave up after %d attempts (last=%s)", name, max_retries, last)

@@ -222,3 +222,104 @@ def test_run_intro_requires_headful_page():
     import asyncio
     r = asyncio.run(sa.run_intro("https://x.shl.com/ce/1", {}, page=None))
     assert r["status"] == "error" and "headless" in r["note"].lower()
+
+
+def test_expired_link_detector():
+    # A dead/expired/consumed SHL autologin token's landing notices — all TERMINAL (1-shot skip).
+    for t in ["Link expired", "This link has expired", "Your invitation is no longer valid",
+              "This link is no longer available", "The assessment is no longer active",
+              "This link has already been used", "Invalid or expired link",
+              "This invitation was consumed", "Your session has expired",
+              "This link has been deactivated"]:
+        assert sa._EXPIRED_RE.search(t), t
+    # it must NOT fire on a live intro / overview / scored / background page (never short-circuit a
+    # real drive) — these all carry a way forward or real widgets.
+    for t in ["About You", "The following list of assessments", "expected time 27 mins Continue",
+              "Which of the following is most like me?", "Start Assessment",
+              "0 Assessment(s) left", "Please select your gender", "Data Protection Notice"]:
+        assert not sa._EXPIRED_RE.search(t), t
+
+
+def test_is_dead_landing_terminal_vs_transient():
+    # explicit expired notice -> terminal (skip after one attempt)
+    assert sa._is_dead_landing("This link has expired.", "https://x.shl.com/#/overview")
+    # SPA routed to the #/link-expired hash -> terminal, even if the body is blank
+    assert sa._is_dead_landing("", "https://x.shl.com/Candidate/#/link-expired")
+    # substantial rendered content with no way forward -> dead flow -> terminal
+    assert sa._is_dead_landing(
+        "We're sorry, something went wrong and this page can no longer be shown to you. "
+        "Please contact your administrator for further assistance with this request.",
+        "https://x.shl.com/#/err")
+    # blank / spinner page -> SPA not hydrated -> TRANSIENT (keep retrying, NOT a dead link)
+    assert not sa._is_dead_landing("", "https://x.shl.com/#/loading")
+    assert not sa._is_dead_landing("Loading...", "https://x.shl.com/#/loading")
+    assert not sa._is_dead_landing("Please wait", "https://x.shl.com/#/loading")
+
+
+class _FakeLoc:
+    def __init__(self, count=0):
+        self._n = count
+
+    async def count(self):
+        return self._n
+
+    @property
+    def first(self):
+        return self
+
+    async def click(self, timeout=None):
+        return None
+
+
+class _FakePage:
+    """Minimal async stand-in for a Playwright page — just enough surface for run_intro's intro
+    loop (goto / cookies / body read / widget + control probes). No network, no browser."""
+    def __init__(self, body: str, url: str):
+        self._body = body
+        self.url = url
+
+    async def goto(self, link, wait_until=None, timeout=None):
+        return None
+
+    async def wait_for_timeout(self, ms):
+        return None
+
+    async def inner_text(self, sel, timeout=None):
+        return self._body
+
+    def get_by_role(self, role, name=None):
+        return _FakeLoc(0)
+
+    def locator(self, sel):
+        return _FakeLoc(0)
+
+    async def evaluate(self, js):
+        return 0
+
+
+def test_run_intro_dead_landing_returns_link_expired():
+    # A dead/expired link's landing -> TERMINAL link_expired on the FIRST step (the runner skips it
+    # without retrying 6x). complete_scored=True mimics the etalon/autonomous lane.
+    import asyncio
+    pg = _FakePage("This assessment link is no longer valid.", "https://x.shl.com/#/link-expired")
+    r = asyncio.run(sa.run_intro("https://integration-talentcentral.us.shl.com/ce/x", {},
+                                 page=pg, complete_scored=True))
+    assert r["status"] == "link_expired", r
+    assert r["steps"] == 1  # caught immediately, no walking/retrying
+
+
+def test_run_intro_blank_landing_stays_stuck():
+    # A still-hydrating / blank SPA (slow egress) is NOT a dead link -> stays `stuck` so the runner
+    # keeps retrying it on a fresh browser (the completion path must not be weakened).
+    import asyncio
+    pg = _FakePage("", "https://x.shl.com/#/loading")
+    r = asyncio.run(sa.run_intro("https://integration-talentcentral.us.shl.com/ce/x", {},
+                                 page=pg, complete_scored=True))
+    assert r["status"] == "stuck", r
+
+
+def test_runner_treats_link_expired_as_terminal():
+    # pending_invites() filters out terminal states; link-expired must be terminal so a dead link is
+    # never re-driven (the churn the fix removes).
+    from backend.tools import shl_assess_runner as runner
+    assert "link-expired" in runner._TERMINAL

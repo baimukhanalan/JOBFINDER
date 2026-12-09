@@ -674,3 +674,39 @@ def test_workday_ids_exclude_drops_named_tenants(monkeypatch):
 
     one = wc.workday_ids(only="sagility")
     assert set(one) == {3}
+
+
+# ---- Workday 404 / error-page landing is classified EXPIRED, not a fillable "unknown" ----------
+
+def test_detect_page_type_expired_on_workday_404():
+    """Workday CxS serves 'The page you are looking for doesn't exist.' on a removed posting AND
+    when it 404/permission-denied blocks the datacenter IP — detect_page_type must read it as
+    'expired' so the mass-hiring lane stops cleanly instead of mapping a fieldless shell as
+    'unknown' and faking a vacuous create-account. Live-captured copy, lower-cased by the detector."""
+    import asyncio
+
+    from backend.applier.analyzer import detect_page_type
+
+    class _Loc:
+        async def all(self):
+            return []
+
+    class _FakePage:
+        def __init__(self, text, url=""):
+            self._t = text
+            self.url = url
+
+        async def inner_text(self, _sel):
+            return self._t
+
+        def locator(self, _sel):
+            return _Loc()
+
+    txt = ("Careers\nThe page you are looking for doesn't exist. Search for Jobs Follow Us")
+    pt = asyncio.run(detect_page_type(_FakePage(txt)))
+    assert pt == "expired", pt
+    # the "does not" phrasing too
+    txt2 = "The page you are looking for does not exist."
+    assert asyncio.run(detect_page_type(_FakePage(txt2))) == "expired"
+    # a normal application form landing is NOT mistaken for expired (sanity: no false positive)
+    assert asyncio.run(detect_page_type(_FakePage("Apply to this job"))) != "expired"

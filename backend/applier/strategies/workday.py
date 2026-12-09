@@ -2691,14 +2691,27 @@ class WorkdayMassHiringStrategy(WorkdayStrategy):
         # GATED LIVE PATH: Apply → Create Account (captcha) → fill → walk the wizard, recording
         # the final Submit WITHOUT clicking it. Every step is best-effort/try-except so a DOM
         # drift never raises into the caller.
+        # FIRST, detect a Workday "page you are looking for doesn't exist" error LANDING — the
+        # posting was removed OR (far more common from this datacenter IP) Workday CxS is serving
+        # our IP a 404 / "permission denied" (rate-limit / IP-reputation; the SAME job fills fine
+        # hours earlier/later). Short-circuit BEFORE touching create-account, so we never fake a
+        # vacuous created=True on a page that never had an email field (which made the probe log
+        # false "reached create-account, stuck on a screener" progress). detect_page_type returns
+        # "expired" for this copy (keyword added in analyzer).
+        from backend.applier.analyzer import detect_page_type as _detect_pt
         try:
-            await self.open_form(page)            # stock Workday "Apply" / "Apply Manually"
-        except Exception as exc:
-            logger.debug("workday_masshiring: open_form raised: %s", exc)
-        try:
-            await self._start_and_create_account(page)
-        except Exception as exc:
-            logger.debug("workday_masshiring: account creation raised: %s", exc)
+            _landing_pt = await _detect_pt(page)
+        except Exception:
+            _landing_pt = ""
+        if _landing_pt != "expired":
+            try:
+                await self.open_form(page)        # stock Workday "Apply" / "Apply Manually"
+            except Exception as exc:
+                logger.debug("workday_masshiring: open_form raised: %s", exc)
+            try:
+                await self._start_and_create_account(page)
+            except Exception as exc:
+                logger.debug("workday_masshiring: account creation raised: %s", exc)
         # The shared pipeline fills whatever is now reachable (base.prefill re-runs open_form,
         # which no-ops once the Apply button is gone). It returns login_required if the account
         # gate is still up (e.g. no captcha key) — the honest "needs the captcha key" signal.
@@ -2711,9 +2724,18 @@ class WorkdayMassHiringStrategy(WorkdayStrategy):
         report["account_password"] = getattr(self, "_account_pw", "")
         if report.get("mode") == "resume_parser_only":
             return report
+        if _landing_pt == "expired":
+            report["page_type"] = "expired"
         if report.get("page_type") in ("login_required", "captcha", "expired"):
-            report["note"] = ("workday_masshiring: account gate not cleared "
-                              "(needs CAPTCHA_SOLVER_KEY + a US residential IP)")
+            if report.get("page_type") == "expired":
+                report["note"] = (
+                    "workday_masshiring: landing is a Workday error page ('page doesn't exist') — "
+                    "the posting was removed OR the datacenter IP is being 404/permission-denied "
+                    "blocked by Workday CxS (intermittent IP-reputation / rate-limit); NOT a "
+                    "code gap. A clean US IP (Webshare/BrightData or a US residential slot) is the fix.")
+            else:
+                report["note"] = ("workday_masshiring: account gate not cleared "
+                                  "(needs CAPTCHA_SOLVER_KEY + a US residential IP)")
             return report
         try:
             await self._fill_workday_gaps(page, profile_form, facts)

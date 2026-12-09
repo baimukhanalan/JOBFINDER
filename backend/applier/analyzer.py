@@ -795,7 +795,13 @@ async def detect_page_type(page: Page) -> str:
 
     if any(kw in text for kw in ["page not found", "no longer available", "job has been filled",
                                   "position has been closed", "position is no longer", "expired",
-                                  "find that page", "job not found", "the job you requested"]) \
+                                  "find that page", "job not found", "the job you requested",
+                                  # Workday CxS serves this exact copy on its job-not-found / error
+                                  # page (posting removed OR the datacenter IP is being 404/
+                                  # permission-denied blocked by Workday) — classify it as expired
+                                  # so the account-create lane stops cleanly instead of reading a
+                                  # fieldless shell as "unknown".
+                                  "looking for doesn't exist", "looking for does not exist"]) \
             or "error=true" in url:   # GH bounces a removed job id to /<co>?error=true
         return "expired"
 

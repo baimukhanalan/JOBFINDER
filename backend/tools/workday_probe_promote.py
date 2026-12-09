@@ -109,11 +109,32 @@ def newest_active_job(source: str) -> int | None:
         return None
 
 
+def _is_active(job_id: int) -> bool:
+    """True when the mass_hiring_jobs row is still active. A DB hiccup returns True (don't suppress
+    a configured probe on a transient error) — the caller only uses False to fall back to a live row."""
+    try:
+        from backend.tools import mail_db
+        with mail_db.conn() as c:
+            cur = c.cursor()
+            cur.execute("SELECT active FROM mass_hiring_jobs WHERE id=%s", (job_id,))
+            r = cur.fetchone()
+        return bool(r and r[0])
+    except Exception:
+        return True
+
+
 def _resolve_job(tenant: str) -> int | None:
-    """The job id to probe for a tenant — the STATIC PENDING id, else the newest active row for a
-    dynamic-source tenant (resolved at runtime)."""
+    """The job id to probe for a tenant — the STATIC PENDING id when it's still ACTIVE, else the
+    newest active row for the tenant (resolved at runtime), else None (⇒ the probe no-ops).
+    Guards against a pinned PENDING id whose posting has since closed: driving a closed posting
+    lands on a Workday 'page doesn't exist' error, which the (now-fixed) classify() reads as an
+    error — but it's pointless work. highmark=15561 went inactive with 0 live rows, so the probe
+    was re-driving a dead URL every tick; this makes it fall back to a live row or no-op instead."""
     if tenant in PENDING:
-        return PENDING[tenant]
+        jid = PENDING[tenant]
+        if _is_active(jid):
+            return jid
+        return newest_active_job(tenant)
     return newest_active_job(tenant)
 
 
@@ -174,10 +195,20 @@ def classify(log: str) -> tuple[str, str]:
     created = "create-account: created=True" in log
     confirmed = ("on-page success" in log or "confirmed=1" in log
                  or re.search(r"confirmed=True", log))
+    # A Workday "page you are looking for doesn't exist" LANDING (posting removed OR our datacenter
+    # IP being 404/permission-denied blocked by Workday CxS) now surfaces as page_type=expired — the
+    # strategy skips create-account on it, so there is no "created=True" to misread as screener
+    # progress. Classify it explicitly as an error so a transient IP block never masquerades as
+    # "needs a screener answer" (which it did before, re-probing the same dead URL forever).
+    error_landing = bool(re.search(
+        r"page_type=expired|landing is a Workday error|page you are looking for does", log, re.I))
     if has_captcha:
         return "captcha", "register-step captcha present"
     if confirmed:
         return "confirmed", "on-page Application Submitted"
+    if error_landing and not created:
+        return ("error", "landing is a Workday error page (posting removed OR the datacenter IP "
+                         "is being blocked/rate-limited by Workday CxS) — not a fillable form")
     if created:
         return "no_captcha_incomplete", "no captcha + created=True but submit not reached (screener/load)"
     return ("error", "drive did not reach create-account")

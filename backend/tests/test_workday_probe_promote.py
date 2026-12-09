@@ -94,3 +94,30 @@ def test_new_tenants_route_to_workday_masshiring_strategy():
         u = f"https://{host}.myworkdayjobs.com/en-US/x/job/y"
         assert mha.is_supported(u)
         assert _MASSHIRING_HOST_RE.search(u)
+
+
+def test_classify_error_landing_not_screener():
+    # A Workday "page doesn't exist" LANDING (posting removed OR datacenter-IP block) must NOT be
+    # read as "created=True, stuck on a screener" — that re-probed the same dead URL forever.
+    assert p.classify("[skip submit — page_type=expired, not an application form]")[0] == "error"
+    assert p.classify("workday_masshiring: landing is a Workday error page ('page doesn't exist')")[0] == "error"
+    assert p.classify("register captcha presence: {'grecaptcha': False}\n"
+                      "the page you are looking for doesn't exist.")[0] == "error"
+    # a genuine created-but-no-submit (no error landing) is STILL no_captcha_incomplete (unchanged)
+    assert p.classify("register captcha presence: {'grecaptcha': False}\n"
+                      "create-account: created=True")[0] == "no_captcha_incomplete"
+
+
+def test_resolve_job_falls_back_when_static_id_inactive(monkeypatch):
+    # highmark=15561 went inactive (posting closed) with 0 live rows -> the probe must NOT keep
+    # driving the dead pinned id: it falls back to a live row, else None (no-op).
+    monkeypatch.setattr(p, "_is_active", lambda jid: False)         # pinned id is closed
+    monkeypatch.setattr(p, "newest_active_job", lambda tenant: None)
+    assert p._resolve_job("highmark") is None                      # -> graceful no-op
+    monkeypatch.setattr(p, "newest_active_job", lambda tenant: 999)
+    assert p._resolve_job("highmark") == 999                       # -> a live row when one exists
+
+
+def test_resolve_job_uses_static_id_when_active(monkeypatch):
+    monkeypatch.setattr(p, "_is_active", lambda jid: True)
+    assert p._resolve_job("highmark") == p.PENDING["highmark"]     # active pinned id kept

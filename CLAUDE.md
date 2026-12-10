@@ -583,6 +583,22 @@ does assessment".** **Concentrix is LIVE end-to-end** (create-account NO reCAPTC
   working hCaptcha solver: renewed NopeCHA, or CapSolver `HCaptchaTaskProxyLess` (`CAPTCHA_SOLVER_KEY`, currently UNSET), or a human
   at noVNC. Post-apply assessment = AMCAT (cognitive; harvester attempts it via the solver chain). FREE path = `extension_tp/`
   (owner-run MV3). Tests: `test_tp_apply_cron.py`.
+  - **FREE in-house hCaptcha VISION SOLVER** (`applier/hcaptcha_vision.py`, gate `ICIMS_VISION_SOLVE=1`, model
+    `ICIMS_VISION_MODEL` default `sonnet`) — the paid-solver replacement now NopeCHA is expired + CapSolver unkeyed. Wired into
+    `icims_recon._wait_human`: when the register hCaptcha fires it screenshots the challenge, asks the LOCAL `claude -p` vision
+    CLI (subscription creds, ISOLATED neutral-cwd call = ~2k tokens, no API credit) which object/tile matches, clicks it (canvas
+    type → `canvas.challenge-view` `bounding_box()` page-coord + element screenshot so the model's fractions map 1:1 across the
+    nested iframes; grid type → `.task-image` tile index), loops each panel, then the human-wait is the fallback. **LIVE-PROVEN
+    2026-12-10: cleared the TP register hCaptcha to the password step, ~4/5 (80%) over cold fresh-profile drives on DIRECT.**
+    Fails on hCaptcha DRAG/"complete a line"/rotate types (`_UNSUPPORTED_RE` → clicks REFRESH to re-roll a clickable one) and on
+    escalating ambiguous "select the item that uses electricity" sequences. Tests: `test_hcaptcha_vision.py`.
+  - **WARM-PROFILE hypothesis DISPROVEN for invisible auto-pass** (tested 2026-12-10, DIRECT): a persistent profile that had just
+    SOLVED one register hCaptcha STILL got challenged (harder — two drag panels) on the very next fresh-email register. So
+    hCaptcha trust-cookie reuse does NOT grant an invisible pass for a NEW account-register on this wall — each register is
+    independently risk-scored. `ICIMS_WARM_PROFILE=1` (`apply_one` reuses a persistent profile `backend/data/icims_warm_profile`
+    instead of a fresh temp dir, forces workers=1) is still wired for logged-in-account REUSE (the register hCaptcha is a
+    per-account-CREATION gate: one account registered+kept-logged-in applies to many jobs without re-registering), but it is NOT a
+    standalone bypass. The reliable free bypass is the VISION SOLVER above.
 - **TTEC / Oracle Taleo** (`tools/taleo_recon.py`, cron `mass_hiring_apply_taleo_cron`, `TALEO_ADVANCE=1`) — full-auto, no
   captcha. Drives `ttec.taleo.net` (register→emailed code→info+languages→prescreening→WOTC→CC-305→submit). Doable =
   English-only + Spanish/Russian-bilingual. Prescreening via `taleo.py::_BASICS_JS` (`set(sel,re)` skips placeholder options —

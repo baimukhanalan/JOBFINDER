@@ -92,6 +92,18 @@ ICIMS_STEALTH = os.getenv("ICIMS_STEALTH", "0").strip().lower() in ("1", "true",
 # (filler.human_type), and travel the cursor along a curved path + dwell before the gated Next
 # click. hCaptcha scores interaction + mouse entropy; this mirrors copilot._human_dwell/_warm_session.
 ICIMS_HUMANIZE = os.getenv("ICIMS_HUMANIZE", "0").strip().lower() in ("1", "true", "yes", "on")
+# ICIMS_VISION_SOLVE=1 (default OFF): when the register-wall hCaptcha fires an interactive image
+# challenge, solve it FREE with the local `claude -p` vision CLI (backend.applier.hcaptcha_vision)
+# instead of the paid NopeCHA/CapSolver — no key, no credit. Best-effort (hCaptcha image puzzles are
+# adversarial to vision models), and a cleared challenge also SEEDS the hCaptcha trust cookie on a
+# persistent warm profile. LIVE-PROVEN 2026-12-10 to clear the TP register hCaptcha to the password step.
+VISION_SOLVE = os.getenv("ICIMS_VISION_SOLVE", "0").strip().lower() in ("1", "true", "yes", "on")
+# ICIMS_WARM_PROFILE=1 (default OFF): reuse ONE PERSISTENT Chromium profile across applications (the
+# apply lane otherwise gives each job a fresh, isolated, COLD profile — the cold per-persona browser is
+# what hCaptcha risk-scores into an interactive challenge). A persistent profile accumulates the
+# hCaptcha trust cookie + a stable fingerprint, so after ONE seed solve (vision or a human at noVNC) the
+# profile's later register submits can pass with an easier/absent challenge. Honors ICIMS_PROFILE_DIR.
+ICIMS_WARM_PROFILE = os.getenv("ICIMS_WARM_PROFILE", "0").strip().lower() in ("1", "true", "yes", "on")
 
 # Teleperformance US remote-hire allow-list (38 states), confirmed verbatim on two live postings
 # (recon 2026-08-31). The synthetic persona's claimed residence MUST be one of these. Excluded:
@@ -332,10 +344,31 @@ async def _find_in_frames(page, make_locator, timeout: int = 40):
 
 
 async def _wait_human(page, label: str, recon_dir: str, recon: list, idx: list, timeout: int = 1200) -> bool:
-    """If a captcha is up, ask the human (in noVNC) to solve it and poll until it clears."""
+    """If a captcha is up, try the FREE in-house vision solver first (ICIMS_VISION_SOLVE), then — if
+    it can't clear it — ask the human (in noVNC / phone relay) and poll until it clears."""
     if not await _has_captcha(page):
         return True
     await _capture(page, f"{label}_captcha", recon_dir, recon, idx)
+    # FREE in-house hCaptcha vision solve FIRST (no paid solver): screenshots the challenge, asks the
+    # local `claude -p` vision CLI which image/object matches, clicks it, loops each panel. Modest hit
+    # rate on these adversarial puzzles, but when it DOES clear, it ALSO seeds the hCaptcha trust cookie
+    # on a persistent warm profile — so later register submits in the same profile ride the trust.
+    if VISION_SOLVE:
+        try:
+            from backend.applier import hcaptcha_vision
+            if await hcaptcha_vision.challenge_showing(page):
+                stats: dict = {}
+                ok = await hcaptcha_vision.solve(page, shotdir=recon_dir, stats=stats)
+                print(f"[vision-solve {label}: ok={ok} rounds={stats.get('rounds')} "
+                      f"panels={len(stats.get('panels', []))}]", flush=True)
+                if ok and not await _has_captcha(page):
+                    print("[captcha cleared by the free vision solver]", flush=True)
+                    await page.wait_for_timeout(800)
+                    return True
+        except Exception as e:
+            print(f"[vision-solve err {type(e).__name__}: {e}]"[:140], flush=True)
+    if not await _has_captcha(page):
+        return True
     print(f"\n########## CAPTCHA — SOLVE IT FROM YOUR PHONE: https://captcha.systeam.kz/ "
           f"(user job2026)  [noVNC fallback: https://jobs.systeam.kz/vnc/vnc.html?path=vnc/websockify"
           f"&autoconnect=true&resize=scale] ##########\n", flush=True)

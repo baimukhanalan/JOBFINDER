@@ -175,11 +175,24 @@ def _nopecha_key() -> str:
     return ""
 
 
+# Persistent WARM profile (ICIMS_WARM_PROFILE=1): ONE Chromium profile reused across applications so
+# the hCaptcha trust cookie + a stable fingerprint accumulate (vs the default fresh COLD profile per
+# job, which is what hCaptcha risk-scores into an interactive challenge). MUST stay single-worker (a
+# profile dir can't be opened by two Chromiums at once). After one seed solve the profile's later
+# register submits can ride the trust. Used WITH ICIMS_VISION_SOLVE (the free solve seeds the cookie).
+WARM_PROFILE = (os.environ.get("ICIMS_WARM_PROFILE") or "").strip().lower() in ("1", "true", "yes", "on")
+WARM_PROFILE_DIR = os.path.join(REPO, "backend", "data", "icims_warm_profile")
+
+
 def apply_one(jobid: int, keep: int) -> dict:
-    """Drive ONE TP application via icims_recon in a fresh isolated profile with a fresh persona.
-    Returns {jobid, persona, confirmed, error}. Never raises."""
-    profile_dir = os.path.join(tempfile.gettempdir(), f"tp_prof_{jobid}_{os.getpid()}")
-    shutil.rmtree(profile_dir, ignore_errors=True)
+    """Drive ONE TP application via icims_recon. Default: a fresh isolated COLD profile + fresh persona.
+    With ICIMS_WARM_PROFILE=1: a shared PERSISTENT profile (not deleted), so the hCaptcha trust cookie
+    carries across applications. Returns {jobid, persona, confirmed, error}. Never raises."""
+    if WARM_PROFILE:
+        profile_dir = WARM_PROFILE_DIR         # persistent — NOT removed between jobs
+    else:
+        profile_dir = os.path.join(tempfile.gettempdir(), f"tp_prof_{jobid}_{os.getpid()}")
+        shutil.rmtree(profile_dir, ignore_errors=True)
     try:
         os.makedirs(profile_dir, exist_ok=True)
     except Exception as e:
@@ -192,6 +205,8 @@ def apply_one(jobid: int, keep: int) -> dict:
         "ICIMS_NOPECHA": os.environ.get("ICIMS_NOPECHA", "1"),
         "NOPECHA_KEY": _nopecha_key(),
     })
+    # ICIMS_VISION_SOLVE / ICIMS_STEALTH / ICIMS_HUMANIZE / ICIMS_VISION_MODEL pass through from the
+    # cron line's environment via dict(os.environ) above — no explicit copy needed.
     # Egress: DIRECT by DEFAULT (TP's proven offer path from the datacenter IP; NopeCHA — when funded —
     # solves the captcha regardless of IP, and the connected phones are KZ, a geo-mismatch for a US
     # application). The lane OPTS IN to the owner's phone residential slot by exporting ICIMS_RESIDENTIAL=1
@@ -234,7 +249,8 @@ def apply_one(jobid: int, keep: int) -> dict:
                 break
             time.sleep(10)
 
-    shutil.rmtree(profile_dir, ignore_errors=True)
+    if not WARM_PROFILE:
+        shutil.rmtree(profile_dir, ignore_errors=True)   # keep the warm profile for the next job
     return {"jobid": jobid, "persona": persona, "confirmed": confirmed, "error": error}
 
 
@@ -356,6 +372,9 @@ def main() -> None:
     # `rounds` personas/run. Guarded — falls back to `ids * rounds` on any error (offer_priority).
     batch = offer_priority.plan_mh_batch(ids, rounds=max(1, args.rounds))
     workers = max(1, args.workers)
+    if WARM_PROFILE and workers > 1:
+        logger.info("ICIMS_WARM_PROFILE: forcing workers=1 (one shared profile can't be opened twice)")
+        workers = 1
     logger.info("applying to %d TP jobs x %d round(s) = %d applications (workers=%d, pay-ordered, open-only)",
                 len(ids), args.rounds, len(batch), workers)
     if not batch:

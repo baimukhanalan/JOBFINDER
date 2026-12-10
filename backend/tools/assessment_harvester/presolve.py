@@ -28,6 +28,10 @@ from backend.tools.assessment_harvester import bank, claude_cli_solver as cli
 
 _FREE = {"speaking", "listening", "typing", "video", "writing"}
 WEAK_SOURCES = {"live_llm", "dialog_llm", "local_llm", "local_textonly_guess", "random"}
+# A banked SPOKEN answer whose source is one of these was drafted by the weak LOCAL model live
+# (`live_llm_spoken`) or copied from a merely-similar earlier prompt (`similar_reuse`) — `--redo-weak`
+# re-drafts it with the strong subscription CLI, which is a scored fluency/coherence lever for Hallo.
+WEAK_SPOKEN_SOURCES = {"live_llm_spoken", "similar_reuse", "live_llm", "dialog_llm", "local_llm"}
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 _DEFAULT_ON = {"hallo"}
 # Harver forced-choice slider pairs are banked as a mangled "[1=a\n\nb] … [6=c\n\nd]" string and are
@@ -103,6 +107,13 @@ def is_likert(options: list[str]) -> bool:
 
 _SJT_RE = re.compile(r"\b(what would you do|how would you (respond|handle)|most effective|best response|"
                      r"least effective|which response|customer (says|asks|calls|is)|a caller)\b", re.I)
+# NEGATIVELY-FRAMED SJT ("which is LEAST effective / the WORST response / what would you be LEAST likely
+# to do / would you NOT do"). These score the OPPOSITE pole — the answer is the response a top agent
+# AVOIDS — so picking the "best" response loses points. Shared by every platform's SJT routing.
+_NEG_SJT_RE = re.compile(
+    r"\bleast (likely|effective|appropriate|helpful|suitable|professional)\b|"
+    r"\bworst\b|\bnot do\b|\bnot be\b|would (you )?not|should (you )?not\b|"
+    r"\bavoid doing\b|least likely to (do|say|choose)|which .* should (you |they )?not", re.I)
 
 
 def _mcq_prompt(question: str, options: list[str], image: str | None, item_type: str,
@@ -116,12 +127,19 @@ def _mcq_prompt(question: str, options: list[str], image: str | None, item_type:
                    f"when several options are desirable prefer the one closest to customer focus, "
                    f"dependability, rule-following and composure.")
     elif item_type in ("sjt", "sales") or _SJT_RE.search(question or ""):
-        persona = ("This is a SITUATIONAL-JUDGEMENT item scored against customer-service best practice. Pick "
-                   "the response a top-performing agent would give: acknowledge and empathise, take "
-                   "ownership, follow policy and verify identity where relevant, resolve or escalate "
-                   "correctly, keep the customer informed, stay professional; never rude, dismissive, "
-                   "dishonest or passing the problem on. For a sales item, the helpful, honest, needs-based "
-                   "recommendation wins.")
+        if _NEG_SJT_RE.search(question or ""):
+            persona = ("This is a NEGATIVELY-FRAMED SITUATIONAL-JUDGEMENT item: it asks which response is the "
+                       "LEAST effective / WORST, or what a top-performing agent would be LEAST likely to do / "
+                       "would NOT do. Pick the response a top agent AVOIDS: rude, dismissive, dishonest, "
+                       "ignoring policy, passing the problem on, leaving the customer uninformed, or making "
+                       "something up. Choose the WORST / least-appropriate option.")
+        else:
+            persona = ("This is a SITUATIONAL-JUDGEMENT item scored against customer-service best practice. Pick "
+                       "the response a top-performing agent would give: acknowledge and empathise, take "
+                       "ownership, follow policy and verify identity where relevant, resolve or escalate "
+                       "correctly, keep the customer informed, stay professional; never rude, dismissive, "
+                       "dishonest or passing the problem on. For a sales item, the helpful, honest, needs-based "
+                       "recommendation wins.")
     else:
         persona = ("This item has an objectively correct answer (comprehension / reasoning / language / "
                    "numeracy): pick the correct option, using the passage or transcript when given. If it "
@@ -216,6 +234,30 @@ async def live_key(platform: str, item_type: str, question: str, options: list[s
 # re-solving the item live every time a transcript is available.
 CTX_SOURCES = {"presolve_cli_ctx", "presolved_ctx", "dialog_llm", "claude_vision"}
 STRONG_MODEL = "sonnet"
+
+# Difficulty-based model routing for OFFLINE bank-building (owner policy 2026-12-10): spend the strong
+# model only on genuinely HARD items; keep easy items on the cheap env default (haiku). The LIVE path is
+# untouched — it replays the already-built bank and only falls back to the env model (haiku) for a
+# never-seen item. So quality is invested once, offline, where it compounds via replay.
+_HARD_ITEM_RE = re.compile(
+    r"\b(numeric|numerical|quantitat|calculat|percentage|ratio|arithmetic|algebra|equation|"
+    r"logical|logic|abstract reasoning|deduc|inference|which (figure|image|shape|option comes)|"
+    r"next in the|complete the (series|sequence|pattern)|comprehension|reading passage|"
+    r"data interpretation|the (chart|graph|table) (shows|below)|diagram)\b",
+    re.I,
+)
+
+
+def _difficulty_model(item_type: str, question: str, image: str | None = None) -> str | None:
+    """OFFLINE bank-build only: STRONG_MODEL for hard items (figural/vision, authored writing, SJT
+    scenarios, numerical/logical/comprehension reasoning), else None → the cheap env default (haiku)."""
+    if image:                                               # figural / diagram / data-viz → hard
+        return STRONG_MODEL
+    if item_type in ("writing", "video", "speaking"):       # authored text / SJT scenario → strong
+        return STRONG_MODEL
+    if _HARD_ITEM_RE.search(question or ""):                # numerical / logical / comprehension
+        return STRONG_MODEL
+    return None                                             # easy MCQ / personality / eligibility → haiku
 _STOP = set("""the a an and or of to in on for with at by from that this these those is are was were be been
 being it its as into than then there their them they he she his her you your we our i my me not no but if
 so do does did can could would should will may might what which who whom why how when where about after
@@ -430,9 +472,12 @@ def pending(platform: str | None = None, types=("mcq", "spoken", "writing"), red
         if kd not in types or _ADAPTER_DECIDED_RE.search(e.get("question") or ""):
             continue
         ak = e.get("answer_key")
-        short_spoken = (kd == "spoken" and ak and ak.get("text")
-                        and len((ak.get("text") or "").split()) < 90)
-        if ak and not (redo_weak and ((kd == "mcq" and is_weak(ak)) or short_spoken)):
+        # A spoken key is WEAK (worth re-drafting with the strong CLI) when it is short OR was produced
+        # by a weak source (local-model live draft / similar-prompt reuse).
+        weak_spoken = (kd == "spoken" and ak and ak.get("text")
+                       and (len((ak.get("text") or "").split()) < 90
+                            or ak.get("source") in WEAK_SPOKEN_SOURCES))
+        if ak and not (redo_weak and ((kd == "mcq" and is_weak(ak)) or weak_spoken)):
             continue
         if kd == "spoken":
             if e.get("platform") != "hallo" or not is_open_spoken(e.get("question", "")):
@@ -481,8 +526,10 @@ def sweep(platform: str | None = None, limit: int = 0, workers: int = 4, types=(
             if plat not in pcache:
                 pcache[plat] = _passages(plat)
             ctx = match_passage(q, opts, pcache[plat])
-        ak = solve(plat, e.get("item_type", ""), q, opts, (e.get("media") or {}).get("image"),
-                   model=model, context=ctx)
+        img = (e.get("media") or {}).get("image")
+        # explicit --model overrides; otherwise pick per item difficulty (hard→sonnet, easy→haiku)
+        m = model or _difficulty_model(e.get("item_type", ""), q, img)
+        ak = solve(plat, e.get("item_type", ""), q, opts, img, model=m, context=ctx)
         if ak and ctx:
             ak["ctx_matched"] = True
         return k, ak

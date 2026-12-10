@@ -275,3 +275,56 @@ def test_captcha_solver_is_imported_in_strategy():
     import backend.applier.strategies.smartrecruiters as sr
     assert hasattr(sr, "captcha_solver")
     assert hasattr(sr.captcha_solver, "solve_on_page")
+
+
+# ---- DataDome wall detection (the wall renders inside a captcha-delivery.com iframe) ------------
+from backend.applier.strategies.smartrecruiters import datadome_wall  # noqa: E402
+
+_DD = "https://geo.captcha-delivery.com/captcha/?initialCid=AHrl&cid=yyW&referer=https%3A%2F%2Fjobs.smartrecruiters.com"
+
+
+def test_datadome_hard_block_is_blocked():
+    # live 2026-12-10: "Access is temporarily restricted … (IP 173.249.18.153)" → t=bv
+    frames = ["https://jobs.smartrecruiters.com/oneclick-ui/company/Sutherland/publication/x",
+              _DD + "&hash=E5A9&t=bv&s=41252&e=9eb4", "about:blank"]
+    assert datadome_wall(frames) == "blocked"
+
+
+def test_datadome_slider_is_a_challenge():
+    assert datadome_wall(["https://jobs.smartrecruiters.com/x", _DD + "&t=fe&s=1"]) == "challenge"
+
+
+def test_no_datadome_frame_is_none():
+    assert datadome_wall(["https://jobs.smartrecruiters.com/oneclick-ui/x", "about:blank"]) is None
+    assert datadome_wall([]) is None
+    # t=bv on some unrelated host never counts
+    assert datadome_wall(["https://example.com/?t=bv"]) is None
+
+
+# ---- SR cron: stop the run after a DataDome hard block (no persona minting / re-hitting the ban) --
+def test_sr_cron_skips_remaining_jobs_after_datadome_block(monkeypatch):
+    from backend.tools import mass_hiring_apply_sr_cron as cron
+    cron._IP_BLOCKED.clear()
+    calls = []
+
+    def _fake_apply(jobid, keep):
+        calls.append(jobid)
+        return {"jobid": jobid, "persona": "p@x", "ack": False, "page_type": "captcha",
+                "blocked": "datadome_blocked"}
+
+    monkeypatch.setattr(cron, "apply_one", _fake_apply)
+    first = cron._do_one(1, 1)
+    second = cron._do_one(2, 1)
+    assert first["blocked"] == "datadome_blocked"
+    assert second.get("skipped") == "datadome_blocked"
+    assert calls == [1]                       # job 2 never drove (no persona, no ban re-hit)
+    cron._IP_BLOCKED.clear()
+
+
+def test_sr_cron_challenge_does_not_trip_the_breaker(monkeypatch):
+    from backend.tools import mass_hiring_apply_sr_cron as cron
+    cron._IP_BLOCKED.clear()
+    monkeypatch.setattr(cron, "apply_one", lambda j, k: {"jobid": j, "ack": False, "page_type": "captcha",
+                                                         "blocked": "datadome_challenge"})
+    cron._do_one(1, 1)
+    assert not cron._IP_BLOCKED.is_set()

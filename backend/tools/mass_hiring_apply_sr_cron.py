@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -61,6 +62,21 @@ def sr_job_ids() -> list[int]:
     return mh_settings.drop_spanish(out)
 
 
+RECON_LOG_DIR = os.path.join(REPO, "logs", "sr_recon")
+
+
+def _save_recon_output(jobid: int, out: str) -> None:
+    """Keep the LAST drive's full recon output per job (logs/sr_recon/<jobid>.log). The cron used to
+    keep only the [result] line, so a 0-ack streak (since 2026-09-21) left no evidence of the failing
+    step. Best-effort, never raises."""
+    try:
+        os.makedirs(RECON_LOG_DIR, exist_ok=True)
+        with open(os.path.join(RECON_LOG_DIR, f"{int(jobid)}.log"), "w") as fh:
+            fh.write(out or "")
+    except Exception:
+        pass
+
+
 def apply_one(jobid: int, keep: int) -> dict:
     """Drive ONE SmartRecruiters application via smartrecruiters_recon (headful :98, fresh persona,
     isolated profile dir). Returns the recon's own {jobid, persona, ack, subject, ...}. Never raises."""
@@ -77,6 +93,7 @@ def apply_one(jobid: int, keep: int) -> dict:
             out = (proc.stdout or "") + "\n" + (proc.stderr or "")
         except subprocess.TimeoutExpired as e:
             out = (e.stdout or "") if isinstance(e.stdout, str) else ""
+            _save_recon_output(jobid, out + "\n[cron] TIMEOUT")
             try:
                 subprocess.run(["pkill", "-f", f"smartrecruiters_recon --job {jobid}"], timeout=20)
             except Exception:
@@ -84,6 +101,7 @@ def apply_one(jobid: int, keep: int) -> dict:
             return {"jobid": jobid, "persona": None, "ack": False, "error": "timeout"}
         except Exception as e:
             return {"jobid": jobid, "persona": None, "ack": False, "error": f"{type(e).__name__}: {e}"}
+        _save_recon_output(jobid, out)
         m = _RESULT_RE.search(out or "")
         if m:
             try:
@@ -97,10 +115,25 @@ def apply_one(jobid: int, keep: int) -> dict:
         shutil.rmtree(profile_dir, ignore_errors=True)
 
 
+# Set once a drive reports a DataDome HARD block (t=bv: "Access is temporarily restricted … automated
+# activity on your network (IP …)"). It is an IP/device ban with nothing to solve, so every further
+# drive this run would only mint another persona + mailbox and re-hit the ban (which keeps the IP
+# flagged) — the remaining jobs are skipped until the next run.
+_IP_BLOCKED = threading.Event()
+
+
 def _do_one(jobid: int, keep: int) -> dict:
+    if _IP_BLOCKED.is_set():
+        logger.info("skipped job %s — DataDome blocked this egress earlier in the run", jobid)
+        return {"jobid": jobid, "persona": None, "ack": False, "skipped": "datadome_blocked"}
     res = apply_one(jobid, keep)
-    logger.info("applied job %s persona=%s -> ack=%s%s",
-                jobid, res.get("persona"), res.get("ack"),
+    if res.get("blocked") == "datadome_blocked":
+        _IP_BLOCKED.set()
+    unfilled = res.get("unfilled") or []
+    logger.info("applied job %s persona=%s -> ack=%s clicked=%s page_type=%s%s unfilled=%d%s%s",
+                jobid, res.get("persona"), res.get("ack"), res.get("clicked"), res.get("page_type"),
+                f" blocked={res['blocked']}" if res.get("blocked") else "",
+                len(unfilled), f" {[str(u)[:60] for u in unfilled[:4]]}" if unfilled else "",
                 f" ERROR {res['error']}" if res.get("error") else "")
     return res
 
@@ -163,7 +196,9 @@ def main() -> None:
         with ThreadPoolExecutor(max_workers=workers) as ex:
             results = list(ex.map(lambda j: _do_one(j, args.keep), ids))
     acks = sum(1 for r in results if r.get("ack"))
-    logger.info("FINISHED: %d/%d acked in %.0fs", acks, len(results), time.time() - started)
+    logger.info("FINISHED: %d/%d acked in %.0fs%s", acks, len(results), time.time() - started,
+                " — DataDome BLOCKED this egress (t=bv IP ban); remaining jobs skipped"
+                if _IP_BLOCKED.is_set() else "")
 
 
 if __name__ == "__main__":

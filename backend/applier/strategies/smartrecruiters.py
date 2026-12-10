@@ -239,6 +239,25 @@ def _env_advance() -> bool:
     return os.getenv("SMARTRECRUITERS_ADVANCE", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def datadome_wall(frame_urls) -> str | None:
+    """PURE: classify a DataDome wall from the page's frame URLs. DataDome renders its page in an
+    iframe on `*.captcha-delivery.com`; the query's `t=` says which: `t=bv` = BLOCKED visitor ("Access
+    is temporarily restricted … Automated (bot) activity on your network (IP …)") — a hard IP/device
+    ban with NO challenge to solve (no captcha solver helps; only a different, clean egress does);
+    any other `t` (`fe` …) = a solvable slider challenge. Returns "blocked" / "challenge" / None.
+    The wall's text lives inside that iframe, so `detect_page_type` (main-frame body text) read it as
+    an empty "unknown" page with 0 fields — the SR lane then logged ack=False with no reason."""
+    kind = None
+    for u in frame_urls or ():
+        u = str(u or "")
+        if "captcha-delivery.com" not in u.lower():
+            continue
+        if re.search(r"[?&]t=bv(?:&|$)", u):
+            return "blocked"
+        kind = "challenge"
+    return kind
+
+
 def _oneclick_url(data) -> str | None:
     """Build the oneclick apply-form URL from the posting page's ONECLICKDATA global.
 
@@ -340,6 +359,16 @@ class SmartRecruitersStrategy(GenericStrategy):
         # On a datacenter IP the oneclick SPA is a DataDome "verify you are human" interstitial
         # → page_type=captcha; leave cleanly (a residential egress is required to reach the form).
         if report.get("page_type") in ("login_required", "captcha", "expired"):
+            return report
+        # DataDome's wall sits in a captcha-delivery.com IFRAME the main-frame text check can't see.
+        try:
+            dd = datadome_wall([f.url for f in page.frames])
+        except Exception:
+            dd = None
+        if dd:
+            report["page_type"] = "captcha"
+            report["blocked"] = f"datadome_{dd}"
+            logger.info("smartrecruiters: DataDome %s wall on the oneclick form", dd)
             return report
         try:
             await self._fill_sr_gaps(page, profile_form, facts)

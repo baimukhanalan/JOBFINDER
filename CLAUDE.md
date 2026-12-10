@@ -625,6 +625,12 @@ does assessment".** **Concentrix is LIVE end-to-end** (create-account NO reCAPTC
   groups`, `_answer_eeo_autocompletes` (type "prefer not"), `_tick_spl_consent` BEFORE EEO + re-tick (judge component `value`),
   `_fix_phone_country`. Keep `grep -c 'async def _tick_spl_consent' == 1`. **COMPANY-AGNOSTIC** — `sr_job_ids()` selects by the
   `jobs.smartrecruiters.com` apply_url HOST not `source`, so any new SR employer (Wayfair) auto-wires with no cron change.
+  **0 acks since 2026-09-21; live 2026-12-10 the oneclick form is a DataDome HARD BLOCK** ("Access is temporarily restricted …
+  automated activity on your network (IP …)", iframe `geo.captcha-delivery.com/captcha/?…&t=bv`) on BOTH the server IP and the
+  KZ phone slot — no challenge to solve, so no captcha key helps; needs a clean (US-residential) egress or the ban to lapse. The
+  wall lives in an iframe, so `detect_page_type` read it as an empty `unknown` page → `datadome_wall(frame_urls)` now reports
+  `page_type=captcha blocked=datadome_blocked|datadome_challenge`; the cron stops the run after the first `datadome_blocked`
+  (no more personas minted against the ban). Full per-job recon output: `logs/sr_recon/<jobid>.log`.
 - **Centene / Workday CxS** (`tools/workday_recon.py drive_apply`, cron `mass_hiring_apply_workday_cron --tenant centene`) —
   HEADFUL persistent-context on `:98` (headless bounces). `_LIVE_TENANTS={centene}` (keyless). After the activation link the
   Sign-In button is covered by an invisible `click_filter` div → `_sign_in` submits several ways. **Concentrix UNBLOCKED — its

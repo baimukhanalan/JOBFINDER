@@ -146,10 +146,12 @@ async def apply_job(jobid: int, keep_min: int = 8) -> dict:
             unfilled = result.get("unfilled") or []
             result_out["unfilled"] = unfilled
             result_out["page_type"] = result.get("page_type")
+            result_out["blocked"] = result.get("blocked")
             print(f"[prefill] page_type={result.get('page_type')} wizard_at_submit={result.get('wizard_at_submit')} "
                   f"unfilled={unfilled}", flush=True)
             if result.get("page_type") in ("captcha", "login_required", "expired"):
-                print(f"[WALL] page_type={result.get('page_type')} — cannot proceed", flush=True)
+                print(f"[WALL] page_type={result.get('page_type')} blocked={result.get('blocked')} "
+                      f"— cannot proceed", flush=True)
                 return result_out
 
             if not unfilled:

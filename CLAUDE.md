@@ -554,9 +554,16 @@ does assessment".** **Concentrix is LIVE end-to-end** (create-account NO reCAPTC
   generic selects never). Also drives the Transcom probe (`apply.careers.transcom.com` host). Tests: `test_avature.py`.
 - **Maximus SHL/OPQ auto-completion** (`tools/shl_assessment.py`) — the one fully-passable assessment. REAL headful browser
   (`DISPLAY=:98`+`sg mail`; SHL rejects headless). `run_intro(link,persona,*,complete_scored=)`; with `SHL_COMPLETE_SCORED`
-  (SYNTHETIC only) → `answer_scored`. COGNITIVE/KNOWLEDGE items (`_is_ability_item`) are ATTEMPTED via the solver chain (banked
-  answer → local model → `answer_key.solve_one`), falling back to an advancing pick — not hard-stopped. Answer bank
-  `data/shl_answer_bank.json`. `shl_assess_runner.py` autonomous (`--drain`, file-locked). EVENT-
+  (SYNTHETIC only) → `answer_scored`. **OFFER-OPTIMAL scoring:** the scored forced_choice/sjt/self_rating/likert items route
+  through the shared harvester `presolve` rubric (`presolve.solve` + `OFFER_PROFILE`, gated `presolve.enabled_for('shl')`) so the
+  persona leans to the employer-scored pole with social-desirability/consistency/negative-framing handling; bank replay FIRST, then
+  presolve, then the local model + the deterministic favourable-profile pick as fallbacks. POLARITY: a NEGATIVELY-framed SJT
+  (`_is_least_framed`: "least likely"/"worst"/"would NOT") selects the most-NEGATIVE option (inverse) — `_pick_sjt`/`_llm_pick`/
+  presolve all honour it. COGNITIVE/KNOWLEDGE items (`_is_ability_item`) are ATTEMPTED via the solver chain (banked
+  answer → presolve/correct-answer solver → local model), falling back to an advancing pick — not hard-stopped. Answer bank
+  `data/shl_answer_bank.json`, re-keyed offline by the strong model: `python -m backend.tools.shl_assessment --rekey-bank
+  --model sonnet` (joint-consistent against OFFER_PROFILE; feedback/attention left untouched). `shl_assess_runner.py` autonomous
+  (`--drain`, file-locked). **Restart `jobfinder-shl-watch` after changing scored-answer code.** EVENT-
   DRIVEN: `mail_indexer._maybe_trigger_shl` (restart indexer after touching the hook). **Never mark completed on weak heuristics**
   (progress≥99 / no `/opq/` in url / a "Reminder" email which LAGS) — ONLY truth = portal "0 assessments left". Do NOT wire
   `talentcentral@shl.com` into the trigger (that's TP AMCAT, a different flow). **PHONE-EGRESS ESCAPE HATCH:** the SHL portal
@@ -566,7 +573,15 @@ does assessment".** **Concentrix is LIVE end-to-end** (create-account NO reCAPTC
   (`ICIMS_NOPECHA=1 ICIMS_PROXY=` DIRECT). Profile(+résumé+emailed code)→Questions→EEO→screener→submit. **State gotcha:** State is
   an AJAX dropdown that auto-fired `parentValue=-999`; `_load_state_via_fetch` reads Country's committed value + injects + syncs,
   and because `_tp_fill` re-fills every tick + wipes it, **ADVANCE in the SAME tick**. Screener/EEO in `strategies/icims.py`.
-  `--workers N`. Heavy on NopeCHA credit. Post-apply assessment = AMCAT (cognitive; harvester attempts it via the solver chain). FREE path = `extension_tp/`
+  `--workers N`. Heavy on NopeCHA credit. **Egress is OPT-IN** (`ICIMS_RESIDENTIAL=1`→live phone slot, `ICIMS_PROXY=<url>`→that
+  exact slot); the cron's `apply_one` hard-pinned `ICIMS_PROXY=""` which silently defeated BOTH (an empty `ICIMS_PROXY`
+  short-circuits `lane_egress` to DIRECT) — now that pin is conditional on NO opt-in, so DIRECT stays the default for every other
+  lane. **Residential does NOT drop the hCaptcha** (live-tested 2026-12-10, job 90919, exit 87.255.197.25 KZ): the job page loads
+  clean (no entry AWS-WAF) but the register-SUBMIT step escalates to a VISIBLE interactive hCaptcha image challenge from the KZ
+  phone IP; a 2nd drive with `ICIMS_STEALTH=1`(real Chrome)+`ICIMS_HUMANIZE=1` ALSO hit it. The gate is the account-register risk
+  score on a COLD, fresh-per-persona profile — NOT the IP (matched residential removed only the entry WAF) — so TP still needs a
+  working hCaptcha solver: renewed NopeCHA, or CapSolver `HCaptchaTaskProxyLess` (`CAPTCHA_SOLVER_KEY`, currently UNSET), or a human
+  at noVNC. Post-apply assessment = AMCAT (cognitive; harvester attempts it via the solver chain). FREE path = `extension_tp/`
   (owner-run MV3). Tests: `test_tp_apply_cron.py`.
 - **TTEC / Oracle Taleo** (`tools/taleo_recon.py`, cron `mass_hiring_apply_taleo_cron`, `TALEO_ADVANCE=1`) — full-auto, no
   captcha. Drives `ttec.taleo.net` (register→emailed code→info+languages→prescreening→WOTC→CC-305→submit). Doable =

@@ -175,3 +175,50 @@ def test_finish_later_is_not_final_submit():
     assert not rx.search("Finish Later")
     assert rx.search("Submit Application") and rx.search("Finish")
     assert "Log In" in _ADVANCE_TXT
+
+
+# ---- apply_one egress env (residential opt-in must NOT be silently defeated) ----------------------
+
+class _FakeProc:
+    def __init__(self, out=""):
+        self.stdout = out
+        self.stderr = ""
+
+
+def _captured_env(monkeypatch, environ):
+    """Run apply_one with subprocess.run faked out and return the ICIMS_* egress env it hands
+    icims_recon. A fake proc with NO 'persona:' line makes apply_one skip the confirmation poll
+    (no sleep, no Maildir read)."""
+    for k in ("ICIMS_RESIDENTIAL", "ICIMS_PROXY", "ICIMS_NOPECHA"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in environ.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(tp, "_nopecha_key", lambda: "")
+    captured = {}
+
+    def _fake_run(cmd, **kw):
+        captured.update(kw.get("env") or {})
+        return _FakeProc("")        # no persona line -> no confirmation polling
+
+    monkeypatch.setattr(tp.subprocess, "run", _fake_run)
+    tp.apply_one(99999, keep=1)
+    return captured
+
+
+def test_apply_one_defaults_to_direct(monkeypatch):
+    env = _captured_env(monkeypatch, {})
+    assert env.get("ICIMS_PROXY") == ""          # DIRECT default — unchanged for every non-opted lane
+    assert env.get("ICIMS_NOPECHA") == "1"
+
+
+def test_apply_one_residential_optin_reaches_phone_branch(monkeypatch):
+    # ICIMS_RESIDENTIAL=1 and no ICIMS_PROXY: apply_one must NOT pin ICIMS_PROXY="" (an empty value
+    # short-circuits lane_egress to DIRECT), so the key is left absent and lane_egress picks the phone slot.
+    env = _captured_env(monkeypatch, {"ICIMS_RESIDENTIAL": "1"})
+    assert "ICIMS_PROXY" not in env
+    assert env.get("ICIMS_RESIDENTIAL") == "1"
+
+
+def test_apply_one_explicit_proxy_preserved(monkeypatch):
+    env = _captured_env(monkeypatch, {"ICIMS_PROXY": "socks5://127.0.0.1:10800"})
+    assert env.get("ICIMS_PROXY") == "socks5://127.0.0.1:10800"

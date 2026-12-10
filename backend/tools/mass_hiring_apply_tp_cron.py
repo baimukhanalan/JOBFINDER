@@ -189,13 +189,20 @@ def apply_one(jobid: int, keep: int) -> dict:
     env.update({
         "ICIMS_PROFILE_DIR": profile_dir,
         "DISPLAY": ":98",
-        "ICIMS_NOPECHA": "1",
-        "ICIMS_PROXY": "",          # DIRECT — TP's offers all come from the datacenter IP; NopeCHA solves
-        #                             the captcha regardless of IP, and the connected phones are KZ (a
-        #                             geo-mismatch for a US application). Opt IN to a phone only via
-        #                             ICIMS_RESIDENTIAL=1, or point at a US slot via ICIMS_PROXY=<url>.
+        "ICIMS_NOPECHA": os.environ.get("ICIMS_NOPECHA", "1"),
         "NOPECHA_KEY": _nopecha_key(),
     })
+    # Egress: DIRECT by DEFAULT (TP's proven offer path from the datacenter IP; NopeCHA — when funded —
+    # solves the captcha regardless of IP, and the connected phones are KZ, a geo-mismatch for a US
+    # application). The lane OPTS IN to the owner's phone residential slot by exporting ICIMS_RESIDENTIAL=1
+    # (or points at a specific slot via ICIMS_PROXY=<url>). Only pin ICIMS_PROXY="" (force DIRECT) when
+    # NEITHER opt-in is present — an empty ICIMS_PROXY short-circuits lane_egress to DIRECT, so pinning it
+    # unconditionally (as it used to) silently defeated ICIMS_RESIDENTIAL=1. Inherited from os.environ so
+    # the cron line's `ICIMS_RESIDENTIAL=1` / `ICIMS_PROXY=<url>` reaches icims_recon.
+    _res_optin = (os.environ.get("ICIMS_RESIDENTIAL") or "").strip().lower() in ("1", "true", "yes", "on")
+    _proxy_optin = (os.environ.get("ICIMS_PROXY") or "").strip() != ""
+    if not _res_optin and not _proxy_optin:
+        env["ICIMS_PROXY"] = ""     # DIRECT default (unchanged for every non-residential lane)
     started = time.time()
     out = ""
     error = None

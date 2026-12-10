@@ -1111,9 +1111,8 @@ def _wd_remote_location_ids(host: str, tenant: str, site: str) -> list[str]:
     ref = f"https://{host}/{site}"
     ids: list[str] = []
     try:
-        r = httpx.post(url, json={"appliedFacets": {}, "limit": 1, "offset": 0, "searchText": ""},
-                       timeout=30, headers={**_UA, "Content-Type": "application/json",
-                                            "Accept": "application/json", "Referer": ref})
+        r = _wd_cxs_post(url, {"appliedFacets": {}, "limit": 1, "offset": 0, "searchText": ""}, ref,
+                         session=_cffi_session("chrome"))
         facets = r.json().get("facets") or []
     except Exception as e:
         print(f"[{tenant} facet-discovery] {type(e).__name__}: {e}", file=sys.stderr)
@@ -1177,6 +1176,41 @@ def _workday_row(j: dict, source: str, company: str, host: str, site: str,
     return row
 
 
+def _wd_cxs_post(url: str, payload: dict, ref: str, session=None, attempts: int = 4):
+    """POST one Workday CxS jobs query; returns the last response (caller reads `.json()`).
+
+    Workday CxS now answers this datacenter IP with a Cloudflare "Security Check" 429 (HTML) for a
+    plain httpx client — since ~mid-Nov most Workday tenants (centene/cigna/elevance/…) collected 0
+    rows run after run. A curl_cffi Session impersonating Chrome's TLS passes the same endpoint
+    (live 2026-12-10: Centene 13/13 pages 200 vs httpx 429). So: browser-TLS `session` first, plain
+    httpx as the fallback, and the old 429 backoff between attempts. Never raises on a bad status."""
+    hdr = {"Content-Type": "application/json", "Accept": "application/json", "Referer": ref}
+    attempts = max(1, attempts)
+    r, last_exc = None, None
+    for _att in range(attempts):
+        for client in ("cffi", "httpx"):
+            if client == "cffi" and session is None:
+                continue
+            try:
+                if client == "cffi":
+                    resp = session.post(url, json=payload, headers=hdr, timeout=30)
+                else:
+                    resp = httpx.post(url, json=payload, timeout=30, headers={**_UA, **hdr})
+            except Exception as e:
+                last_exc = e
+                continue
+            r = resp
+            if r.status_code == 200:
+                return r
+        if r is not None and r.status_code not in (429, 403, 503):
+            return r                     # a non-retryable answer (404 / 400 …) — let the caller see it
+        if _att < attempts - 1:
+            time.sleep(min(60, 8 * 2 ** _att))
+    if r is None and last_exc is not None:
+        raise last_exc
+    return r
+
+
 def _fetch_workday(source: str, company: str, host: str, tenant: str, site: str, *,
                    search_texts=("",), applied_facets=None, offset_cap: int = 200,
                    us_confirmed: bool = False, title_remote: bool = False,
@@ -1184,21 +1218,16 @@ def _fetch_workday(source: str, company: str, host: str, tenant: str, site: str,
     url = f"https://{host}/wday/cxs/{tenant}/{site}/jobs"
     ref = f"https://{host}/{site}"
     rows, seen = [], set()
+    sess = _cffi_session("chrome")      # browser TLS — see _wd_cxs_post (None → httpx only)
 
     def _drain(facets, st, assume_remote) -> None:
         offset = 0
         while offset < offset_cap:
             try:
-                # Workday CxS 429s an HTML page after a burst; back off instead of reading 0 rows
-                # (a 0-row tenant gets ALL its jobs deactivated → its apply lane starves).
-                for _att in range(4):
-                    r = httpx.post(url, json={"appliedFacets": facets or {}, "limit": 20,
-                                              "offset": offset, "searchText": st}, timeout=30,
-                                   headers={**_UA, "Content-Type": "application/json",
-                                            "Accept": "application/json", "Referer": ref})
-                    if r.status_code != 429:
-                        break
-                    time.sleep(min(60, 8 * 2 ** _att))
+                # Workday CxS 429s an HTML page after a burst / a Cloudflare check; back off instead
+                # of reading 0 rows (a 0-row tenant gets ALL its jobs deactivated → its lane starves).
+                r = _wd_cxs_post(url, {"appliedFacets": facets or {}, "limit": 20,
+                                       "offset": offset, "searchText": st}, ref, session=sess)
                 js = r.json().get("jobPostings") or []
             except Exception as e:
                 print(f"[{source} st={st!r} off={offset}] {type(e).__name__}: {e}", file=sys.stderr)

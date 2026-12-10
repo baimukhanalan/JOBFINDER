@@ -521,7 +521,10 @@ Connectors (endpoint + honest live yield; most are future-proof collect-first):
 - **Gotchas:** `upsert_jobs` drops out-of-range salary (non-numeric or ≥10M — NUMERIC(10,2) overflow aborted the WHOLE collect);
   `_maximus_params` sends `conditionalLinkConfig` only when config has it (else 500→0 rows); Alorica on Bling API
   (`POST alorica-api.bling-ai.com/.../filter`, `workType=Remote`); Workday CxS 429s after bursts → `_drain` retries ×4
-  `min(60,8·2^n)` backoff + `collect()` NEVER `deactivate_stale` on a 0-row fetch; **TP iCIMS "Finish Later" is NOT the final
+  `min(60,8·2^n)` backoff + `collect()` NEVER `deactivate_stale` on a 0-row fetch; **Workday CxS sits behind a Cloudflare
+  "Security Check" (HTML 429) for plain httpx from this IP since ~mid-Nov** (centene/cigna/elevance/… collected 0 run after run
+  → stale expired rows stayed active, the lane re-drove a dead posting) → `_wd_cxs_post` uses a curl_cffi `impersonate="chrome"`
+  session first, httpx fallback; **TP iCIMS "Finish Later" is NOT the final
   submit** (`_FINAL_SUBMIT_RE = \bfinish\b(?!\s+later)`; stuck-guard skips a job after 6 consecutive unconfirmed 72h,
   `TP_STUCK_GUARD=0` disables); `orc_job_ids` filters `apply_url ILIKE '%oraclecloud.com%'`.
 

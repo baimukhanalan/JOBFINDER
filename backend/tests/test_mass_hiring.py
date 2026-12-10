@@ -1970,3 +1970,52 @@ def test_alorica_blank_pay_and_senior_and_missing_id():
     assert row is not None and row["salary_min"] is None and row["salary_raw"] is None
     assert mh._alorica_row(_al("Chief Medical Officer, Healthcare Global Practice")) is None
     assert mh._alorica_row(_al("Work-At-Home Customer Service Agent", jid="")) is None
+
+
+# ---- Workday CxS fetch: browser-TLS first (Cloudflare "Security Check" 429 on plain httpx) -------
+class _Resp:
+    def __init__(self, code, body=None):
+        self.status_code = code
+        self._body = body if body is not None else {}
+
+    def json(self):
+        if self.status_code != 200:
+            raise ValueError("html security check")
+        return self._body
+
+
+class _Sess:
+    def __init__(self, codes):
+        self.codes = list(codes)
+        self.calls = 0
+
+    def post(self, url, json=None, headers=None, timeout=None):
+        self.calls += 1
+        return _Resp(self.codes.pop(0), {"jobPostings": [{"title": "x"}]})
+
+
+def test_wd_cxs_post_prefers_browser_tls_session(monkeypatch):
+    # cffi session answers 200 → httpx is never touched, no backoff sleep
+    monkeypatch.setattr(mh.httpx, "post", lambda *a, **k: (_ for _ in ()).throw(AssertionError("httpx used")))
+    monkeypatch.setattr(mh.time, "sleep", lambda s: None)
+    s = _Sess([200])
+    r = mh._wd_cxs_post("https://t.wd5.myworkdayjobs.com/wday/cxs/t/s/jobs", {}, "ref", session=s)
+    assert r.status_code == 200 and r.json()["jobPostings"] and s.calls == 1
+
+
+def test_wd_cxs_post_falls_back_to_httpx_then_backs_off_on_429(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(mh.time, "sleep", lambda s: sleeps.append(s))
+    hx = iter([_Resp(429), _Resp(200, {"jobPostings": []})])
+    monkeypatch.setattr(mh.httpx, "post", lambda *a, **k: next(hx))
+    s = _Sess([429, 429])                       # Cloudflare check on both cffi attempts
+    r = mh._wd_cxs_post("u", {}, "ref", session=s)
+    assert r.status_code == 200                 # 2nd attempt's httpx got through
+    assert sleeps == [8]                        # one backoff between the two attempts
+
+
+def test_wd_cxs_post_without_session_is_plain_httpx(monkeypatch):
+    monkeypatch.setattr(mh.time, "sleep", lambda s: None)
+    monkeypatch.setattr(mh.httpx, "post", lambda *a, **k: _Resp(404))
+    r = mh._wd_cxs_post("u", {}, "ref", session=None)
+    assert r.status_code == 404                 # non-retryable → returned at once (caller logs it)

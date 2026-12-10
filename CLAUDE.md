@@ -541,7 +541,9 @@ does assessment".** **Concentrix is LIVE end-to-end** (create-account NO reCAPTC
   ADVANCE=1 … phenom_recon --limit 4`. Tests: `test_phenom.py`, `test_workday_phenom_recon.py`. **Since 2026-11-10 "Apply now"
   opens an email-gated "Continue to Apply" popup instead of navigating** (lane sat on the job page, filled the 'subscribe to
   similar jobs' widget, confirmed=0 for a month) → `_direct_apply_fallback` loads `<origin>/us/en/apply?jobSeqNo=<seq>`
-  (seq from `phApp.ddo.jobDetail.data.job.jobSeqNo`) when the click leaves us on `/job/`.
+  (seq from `phApp.ddo.jobDetail.data.job.jobSeqNo`) when the click leaves us on `/job/`. The wizard submits INSIDE prefill
+  (driver shows `clicked=False`); on `/applythankyou?status=success` `drive_apply` now POLLS the Maildir (the receipt can land
+  ~10s after the old single check → a real submit was logged `confirmed=False`).
 - **Humana / Phenom → Workday CxS** (`PhenomWorkdayStrategy` → shared Workday create-account; source `humana`, hosts
   `humana.wd5`). NOT manually cron-wired — the `*/30 workday_probe_promote` cron drives it on a quiet `:98` and AUTO-PROMOTES to
   `_LIVE_TENANTS` on a confirmed submit with no register captcha. Seasonal AEP. `auto_status='needs_laptop'`.

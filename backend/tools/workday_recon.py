@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -173,6 +174,18 @@ def _row(job_id: int) -> dict | None:
         return None
     return {"id": r[0], "title": r[1], "apply_url": r[2], "company": r[3], "company_key": r[4],
             "source": r[5], "source_id": r[6], "location_raw": r[7]}
+
+
+_WIZARD_SUBMITTED_RE = re.compile(r"/applythankyou\?(?:[^#]*&)?status=success\b", re.I)
+
+
+def _submitted_in_wizard(url: str) -> bool:
+    """PURE: did the strategy's own wizard already submit? Phenom (Conduent) walks its whole guest
+    wizard inside prefill and lands on `/applythankyou?status=success`, so the generic Submit click
+    below finds no button (clicked=False) and the Maildir was checked ONCE, immediately — live
+    2026-12-10 the 'Thank You for Applying' receipt arrived 10s after that check, so a real submit
+    was reported confirmed=False. On this URL the mailbox is polled like a clicked submit."""
+    return bool(_WIZARD_SUBMITTED_RE.search(url or ""))
 
 
 def _confirmed(email: str, since_ts: float) -> bool:
@@ -460,6 +473,14 @@ async def drive_apply(row: dict, *, advance_env: str, keep_minutes: int = 13,
             _pt = (result or {}).get("page_type")
             poll_worthwhile = (advance and out.get("clicked")
                                and _pt not in ("login_required", "captcha", "expired"))
+            try:
+                _cur_url = page.url or ""
+            except Exception:
+                _cur_url = ""
+            if advance and not poll_worthwhile and _submitted_in_wizard(_cur_url):
+                out["submitted_in_wizard"] = True
+                poll_worthwhile = True
+                print("[wizard reached its success page — polling the persona mailbox]", flush=True)
             # ON-PAGE confirmation: Concentrix/Workday shows a submission-SUCCESS page after Submit
             # even when NO receipt email is sent (or it lags), so the email-only poll false-reported
             # confirmed=False on a genuinely-submitted app. Capture a post-submit shot + read the DOM

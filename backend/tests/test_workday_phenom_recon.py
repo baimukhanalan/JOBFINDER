@@ -134,3 +134,22 @@ def test_phenom_recon_pay_orders_the_pool(monkeypatch):
     phenom_recon.main()
     assert seen["ids"] == [11, 22, 33, 44]          # the WHOLE pool was handed to the planner
     assert seen["kw"].get("rounds") == 1
+
+
+# ---- Phenom wizard submits inside prefill → poll the mailbox, don't check it once ----------------
+def test_submitted_in_wizard_on_phenom_success_page():
+    from backend.tools.workday_recon import _submitted_in_wizard
+    assert _submitted_in_wizard(
+        "https://careers.conduent.com/us/en/applythankyou?status=success&jobSeqNo=COJCONUS27040EXTERNALENUS")
+    assert _submitted_in_wizard(
+        "https://careers.conduent.com/us/en/applythankyou?jobSeqNo=X1&status=success")
+
+
+def test_submitted_in_wizard_false_elsewhere():
+    from backend.tools.workday_recon import _submitted_in_wizard
+    assert not _submitted_in_wizard(
+        "https://careers.conduent.com/us/en/apply?jobSeqNo=COJCONUS27040EXTERNALENUS&step=1")
+    assert not _submitted_in_wizard("https://careers.conduent.com/us/en/applythankyou?status=failure")
+    assert not _submitted_in_wizard("https://centene.wd5.myworkdayjobs.com/en-US/Centene_External/job/x")
+    assert not _submitted_in_wizard("")
+    assert not _submitted_in_wizard(None)

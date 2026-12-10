@@ -653,7 +653,10 @@ does assessment".** **Concentrix is LIVE end-to-end** (create-account NO reCAPTC
   deterministic valid-format US number (real area code, keyed on email; 20k-sample 100% valid). `ORC_PHONE` still overrides.
   **WOTC** opt-out is OPT-IN `ORC_WOTC_OPTOUT=1` (jobcredits.com ASP.NET redirect is flaky → left pending by default). **ONE
   residual: Postal Code** (CX typeahead scope quirk when City auto-cascades a different county). Cron **ARMED BY DEFAULT** (no
-  ORC_PHONE gate). Live ack unproven this pass (deferred under `:98` load). Tests: `test_oracle_orc.py`.
+  ORC_PHONE gate). Live ack unproven this pass (deferred under `:98` load). Tests: `test_oracle_orc.py`. **Lane is IDLE since
+  Alorica moved its US openings to Bling** (`alorica-hire.bling-ai.com` SPA, collected via the Bling API) — `orc_job_ids` keeps
+  only `oraclecloud.com` apply URLs, so there is nothing to drive (Molina's one ORC row is probe-blocked). Needs a Bling apply
+  connector to revive.
 - **Foundever / SuccessFactors** (`strategies/foundever.py::SuccessFactorsStrategy`, driver `foundever_recon.py`, cron
   `mass_hiring_apply_foundever_cron.py`, `FOUNDEVER_ADVANCE=1`) — **FULL-AUTO to a real ack from DC IP, NO captcha, NO résumé;
   LIVE-PROVEN.** RMK "Apply now" dropdown → `#applyOption-top-manual` → SuccessFactors careersection `career4.successfactors.com?

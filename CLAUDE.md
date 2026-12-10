@@ -535,7 +535,10 @@ does assessment".** **Concentrix is LIVE end-to-end** (create-account NO reCAPTC
   `select_option`, DRP/agreement via a real label click (JS `checked=` is REJECTED), never the `#phenomChatbotWrapper` overlay or
   the Qualtrics/Medallia popup (`_dismiss_chatbot`/`_dismiss_feedback_popup`), `_sanitize_phone` strips `()`. apply-studio
   reCAPTCHA v2 OFF for Conduent; Oracle-HCM invisible v3 passed by NopeCHA. Live-proven. OFF ⇒ dry run. Cron `6 4,14 … PHENOM_
-  ADVANCE=1 … phenom_recon --limit 4`. Tests: `test_phenom.py`, `test_workday_phenom_recon.py`.
+  ADVANCE=1 … phenom_recon --limit 4`. Tests: `test_phenom.py`, `test_workday_phenom_recon.py`. **Since 2026-11-10 "Apply now"
+  opens an email-gated "Continue to Apply" popup instead of navigating** (lane sat on the job page, filled the 'subscribe to
+  similar jobs' widget, confirmed=0 for a month) → `_direct_apply_fallback` loads `<origin>/us/en/apply?jobSeqNo=<seq>`
+  (seq from `phApp.ddo.jobDetail.data.job.jobSeqNo`) when the click leaves us on `/job/`.
 - **Humana / Phenom → Workday CxS** (`PhenomWorkdayStrategy` → shared Workday create-account; source `humana`, hosts
   `humana.wd5`). NOT manually cron-wired — the `*/30 workday_probe_promote` cron drives it on a quiet `:98` and AUTO-PROMOTES to
   `_LIVE_TENANTS` on a confirmed submit with no register captcha. Seasonal AEP. `auto_status='needs_laptop'`.

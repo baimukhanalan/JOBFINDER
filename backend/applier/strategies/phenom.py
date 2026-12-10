@@ -81,6 +81,35 @@ def _gen_password() -> str:
 # Phenom→Oracle tenant here (verified `"ats":"ORACLEHCM"` + hvhapply) to route it the same way.
 _PHENOM_ORACLE_HOSTS = ("careers.conduent.com",)
 
+# A Phenom JOB-DETAIL page: `<origin>[/<country>/<lang>]/job/<id>[/<slug>]`. Captures the origin and
+# the optional locale prefix so the direct apply URL keeps the same site + locale.
+_PHENOM_JOB_PAGE_RE = re.compile(r"^(https?://[^/?#]+)((?:/[a-z]{2}){0,2})/job/[^?#]*", re.I)
+_PHENOM_SEQ_RE = re.compile(r"^[A-Za-z0-9_-]{6,80}$")
+
+
+def phenom_direct_apply_url(page_url: str, job_seq: str) -> str | None:
+    """PURE: the Phenom apply page for a job — `<origin>/<country>/<lang>/apply?jobSeqNo=<seq>` — built
+    from the job-detail URL + its jobSeqNo. Conduent (2026-11-10) put an email-gated "Continue to Apply"
+    popup in front of the "Apply now" button, so the click no longer navigates and the old handoff
+    stayed on the job page (filling the 'subscribe to similar jobs' widget instead of the application).
+    The apply page itself is unchanged and loads directly by jobSeqNo (verified: pageName=apply).
+    None when the URL is not a Phenom job page or the seq is missing/implausible."""
+    m = _PHENOM_JOB_PAGE_RE.match((page_url or "").strip())
+    seq = (job_seq or "").strip()
+    if not m or not _PHENOM_SEQ_RE.match(seq):
+        return None
+    return f"{m.group(1)}{m.group(2)}/apply?jobSeqNo={seq}"
+
+
+# The job's own jobSeqNo from Phenom's page data (`phApp.ddo.jobDetail.data.job.jobSeqNo`). The
+# data-ph-at-job-seqno-text attributes are NOT used: the page also lists "similar jobs" carrying
+# their own seqnos.
+_PHENOM_JOB_SEQ_JS = r"""()=>{
+  try{const j=window.phApp&&phApp.ddo&&phApp.ddo.jobDetail&&phApp.ddo.jobDetail.data&&phApp.ddo.jobDetail.data.job;
+      if(j&&j.jobSeqNo) return String(j.jobSeqNo);}catch(_){}
+  const m=(document.documentElement.innerHTML||'').match(/"jobDetail":\{[\s\S]{0,200000}?"jobSeqNo":"([^"]+)"/);
+  return m?m[1]:'';}"""
+
 
 class PhenomStrategy(OracleORCStrategy):
     """Conduent: a Phenom wrapper over an Oracle HCM guest apply. Inherits Oracle CX's JET
@@ -884,21 +913,44 @@ class PhenomStrategy(OracleORCStrategy):
                     break
             except Exception:
                 continue
-        if not clicked:
-            return
-        # Some Phenom HVH flows show a guest chooser ("Apply as Guest" / "Continue without an
-        # account") before the form — take the guest/manual path (no third-party login).
-        for sel in ('button:has-text("Apply as Guest")', 'a:has-text("Apply as Guest")',
-                    'button:has-text("Continue as Guest")', 'button:has-text("Apply without")',
-                    'button:has-text("Continue")'):
-            try:
-                btn = page.locator(sel).first
-                if await btn.count() and await btn.is_visible(timeout=800):
-                    await btn.click()
-                    await page.wait_for_timeout(2000)
-                    break
-            except Exception:
-                continue
+        if clicked:
+            # Some Phenom HVH flows show a guest chooser ("Apply as Guest" / "Continue without an
+            # account") before the form — take the guest/manual path (no third-party login).
+            for sel in ('button:has-text("Apply as Guest")', 'a:has-text("Apply as Guest")',
+                        'button:has-text("Continue as Guest")', 'button:has-text("Apply without")',
+                        'button:has-text("Continue")'):
+                try:
+                    btn = page.locator(sel).first
+                    if await btn.count() and await btn.is_visible(timeout=800):
+                        await btn.click()
+                        await page.wait_for_timeout(2000)
+                        break
+                except Exception:
+                    continue
+        await self._direct_apply_fallback(page)
+
+    async def _direct_apply_fallback(self, page: Page) -> bool:
+        """Still on the Phenom JOB page after the Apply click (Conduent's email-gated "Continue to
+        Apply" popup since 2026-11-10 — the click opens the popup instead of navigating)? Load the
+        apply page directly by the job's jobSeqNo. A no-op once the handoff already left the job
+        page (old direct-navigate flow, Oracle CX redirect). Never raises; True when it navigated."""
+        try:
+            seq = await page.evaluate(_PHENOM_JOB_SEQ_JS)
+        except Exception:
+            seq = ""
+        url = phenom_direct_apply_url(page.url or "", seq or "")
+        if not url:
+            return False
+        try:
+            logger.info("phenom: Apply click left us on the job page — loading %s", url)
+            await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            await page.wait_for_timeout(3500)
+            await self._dismiss_cookie_banner(page)
+            await self._dismiss_chatbot(page)
+            return True
+        except Exception as exc:
+            logger.info("phenom: direct apply navigation failed: %s", exc)
+            return False
 
     async def prefill(self, page: Page, profile_form: dict, resume_path: str,
                       cover_letter: str = "", job: dict | None = None,

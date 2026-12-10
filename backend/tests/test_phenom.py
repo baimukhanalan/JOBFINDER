@@ -319,3 +319,85 @@ def test_trustarc_accept_control_is_clicked():
     assert r["accepted"] is True                    # the Accept control was really clicked
     assert r["overlay_blocking"] is False           # its handler removed the overlay
     assert r["submit_ok"] and r["submit_fired"]     # and Submit is now reachable
+
+
+# ---- Conduent "Continue to Apply" popup (2026-11-10) → direct apply-page fallback ---------------
+# Conduent put an email-gated "Continue to Apply" popup in front of "Apply now": the click no longer
+# navigates, so the handoff stayed on the JOB page and filled the 'subscribe to similar jobs' widget.
+# The fallback loads `<origin>/<country>/<lang>/apply?jobSeqNo=<seq>` directly.
+from backend.applier.strategies.phenom import phenom_direct_apply_url  # noqa: E402
+
+
+def test_direct_apply_url_from_job_page():
+    u = "https://careers.conduent.com/us/en/job/27040/Medicaid-Call-Center-Customer-Care-Associate-"
+    assert phenom_direct_apply_url(u, "COJCONUS27040EXTERNALENUS") == \
+        "https://careers.conduent.com/us/en/apply?jobSeqNo=COJCONUS27040EXTERNALENUS"
+    # bare /job/<id> (the board's stored apply_url) + a query string
+    assert phenom_direct_apply_url("https://careers.conduent.com/us/en/job/27040?src=x", "SEQ123456") == \
+        "https://careers.conduent.com/us/en/apply?jobSeqNo=SEQ123456"
+
+
+def test_direct_apply_url_none_off_the_job_page_or_without_seq():
+    seq = "COJCONUS27040EXTERNALENUS"
+    # already on the apply / thank-you page or an Oracle CX redirect → nothing to do
+    assert phenom_direct_apply_url(f"https://careers.conduent.com/us/en/apply?jobSeqNo={seq}", seq) is None
+    assert phenom_direct_apply_url("https://careers.conduent.com/us/en/applythankyou?status=success", seq) is None
+    assert phenom_direct_apply_url(
+        "https://x.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/job/1", seq) is None
+    # missing / template / implausible seq → None (never navigate to a broken URL)
+    for bad in ("", "${jobDetail.jobSeqNo}", "a b", "x"):
+        assert phenom_direct_apply_url("https://careers.conduent.com/us/en/job/27040", bad) is None
+
+
+_JOB_SEQ = "COJTEST27040EXTERNALENUS"
+_JOB_URL = "https://careers.phenom-fixture.test/us/en/job/27040/Remote-CSR"
+_APPLY_URL = f"https://careers.phenom-fixture.test/us/en/apply?jobSeqNo={_JOB_SEQ}"
+
+
+async def _run_handoff(apply_link_html: str) -> str:
+    """Serve a fake Phenom job page + apply page via request routing (no network), run the Phenom
+    Apply handoff on the job page, and return the URL the page ended on."""
+    job_html = (
+        "<html><body><script>window.phApp={ddo:{jobDetail:{status:200,data:{job:{jobSeqNo:'"
+        + _JOB_SEQ + "'}}}}};</script>"
+        # a similar-jobs card carrying ANOTHER seqno — must not be the one used
+        "<a data-ph-at-job-seqno-text='COJOTHER99999EXTERNALENUS'>Other job</a>"
+        + apply_link_html +
+        "<div id='pop' style='display:none'>You are one step away to start applying"
+        "<input id='notifiedEmail' type='email'><a data-ph-at-id='apply-continue-link'>Continue to Apply</a>"
+        "</div></body></html>")
+    apply_html = "<html><body><form><input id='firstName'><input id='lastName'></form></body></html>"
+
+    async def _serve(route):
+        url = route.request.url
+        body = apply_html if "/apply?" in url else job_html
+        await route.fulfill(status=200, content_type="text/html", body=body)
+
+    pw = await async_playwright().start()
+    try:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            await page.route("https://careers.phenom-fixture.test/**", _serve)
+            await page.goto(_JOB_URL, wait_until="domcontentloaded")
+            await PhenomStrategy()._phenom_apply_handoff(page)
+            return page.url
+        finally:
+            await browser.close()
+    finally:
+        await pw.stop()
+
+
+@_needs_pw
+def test_handoff_loads_apply_page_when_apply_click_only_opens_the_email_popup():
+    # The live Conduent DOM: "Apply now" opens the email-gated popup and does NOT navigate.
+    link = ("<a class='btn primary-button apply' role='button' data-ph-at-id='apply-link' "
+            "onclick=\"document.getElementById('pop').style.display='block';return false;\">Apply now</a>")
+    assert asyncio.run(_run_handoff(link)) == _APPLY_URL
+
+
+@_needs_pw
+def test_handoff_keeps_the_old_flow_when_apply_click_navigates():
+    # The pre-2026-11-10 flow (Apply navigates to the apply page itself) is untouched.
+    link = f"<a role='button' data-ph-at-id='apply-link' href='{_APPLY_URL}&pjid=abc'>Apply now</a>"
+    assert asyncio.run(_run_handoff(link)) == _APPLY_URL + "&pjid=abc"

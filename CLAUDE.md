@@ -21,6 +21,12 @@ recruiter replies land in a Gmail-style inbox per candidate.
 Stack: Python 3.12 · FastAPI · Playwright · **psycopg2 / Postgres `jobfinder_crm`** · Dovecot+Postfix Maildir · aiogram ·
 python-jobspy. Résumé tailoring + answer drafting use the **local Sumrak LLM** (`llm_*` in `config.py`, `sumrak-smart`), NOT
 the Anthropic API (`ANTHROPIC_API_KEY` empty).
+**LLM routing (owner 2026-12-10):** every LLM call (tailoring, screener answers, assessment `answer_key`/`writex`/SHL) goes
+through Sumrak with `LLM_MODEL=gpt-5.6-luna` → the owner's Codex/ChatGPT account (`/home/programmer/.codex/auth.json`). Sumrak
+(`/home/projects/LLM/ecosystem.config.js`): `LLM_PRIMARY=codex`, `CLAUDE_DISABLE_SUBSCRIPTION=1`, `CEREBRAS_API_KEY=''`
+(`sumrak-turbo` → luna). Claude CLI paths are OFF in `backend/.env` (`TAILOR_CLAUDE_CLI=0`, `HARVEST_PRESOLVE=0`,
+`HARVEST_CLAUDE_SOLVER=0`) — the dead Claude subscription returned its ERROR TEXT as an answer. The hCaptcha vision solver is
+Claude-only → the TP register captcha stays unsolved until Claude/NopeCHA return. Config backups: `~/backups/`.
 
 **Nav** (`mailcrm_ui._NAV`, 6 rail entries): **Кандидаты** (`/mail/candidates`, primary — Gmail inbox grouped by candidate),
 **События найма** (`/hiring-events`), **Вакансии** (merges Каталог `/catalog` + Mass Hiring `/mass-hiring` + Незавершённые

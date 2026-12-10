@@ -710,3 +710,36 @@ def test_detect_page_type_expired_on_workday_404():
     assert asyncio.run(detect_page_type(_FakePage(txt2))) == "expired"
     # a normal application form landing is NOT mistaken for expired (sanity: no false positive)
     assert asyncio.run(detect_page_type(_FakePage("Apply to this job"))) != "expired"
+
+
+# ---- Centene Race: the only non-disclosure option is "Undisclosed (United States of America)" -----
+_CENTENE_RACE = [
+    "American Indian or Alaska Native (Not Hispanic or Latino) (United States of America)",
+    "Asian (Not Hispanic or Latino) (United States of America)",
+    "Black or African American (Not Hispanic or Latino) (United States of America)",
+    "Hispanic or Latino (United States of America)",
+    "Native Hawaiian or Other Pacific Islander (Not Hispanic or Latino) (United States of America)",
+    "Two or More Races (Not Hispanic or Latino) (United States of America)",
+    "Undisclosed (United States of America)",
+    "White (Not Hispanic or Latino) (United States of America)",
+]
+
+
+def test_centene_race_declines_to_undisclosed():
+    # live 2026-12-10: no _DECLINE_VALUES entry matched, Race stayed on 'Select One' and the required
+    # field blocked every Centene submit. The FIRST decline value that hits anything must be the
+    # Undisclosed option — never a race.
+    first = next((h for v in _DECLINE_VALUES for h in [_fuzzy_hits(v, _CENTENE_RACE)] if h), [])
+    assert first == ["Undisclosed (United States of America)"], first
+
+
+def test_no_decline_value_matches_a_centene_race():
+    for val in _DECLINE_VALUES:
+        for hit in _fuzzy_hits(val, _CENTENE_RACE):
+            assert hit.startswith("Undisclosed"), (val, hit)
+
+
+def test_undisclosed_value_is_not_redeclined():
+    N = WorkdayMassHiringStrategy._needs_demo_redecline
+    assert N("Undisclosed (United States of America)") is False
+    assert N("Select One") is True

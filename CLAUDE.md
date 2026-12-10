@@ -634,7 +634,10 @@ does assessment".** **Concentrix is LIVE end-to-end** (create-account NO reCAPTC
   Workday MONIKER multiselect → `_fill_wd_source` delegates to GENERIC `_fill_wd_prompt(page,label_substr,wants)` (locates by
   field label, types a leaf want, clicks the surfaced option, drills a category, verifies a pill). Probe-promote is the live
   verification — do NOT manually add sagility to `_LIVE_TENANTS`. Molina is ORC not Workday. `_pick_proxy()` routes the headful
-  browser (`WORKDAY_PROXY=…`/`direct`); NopeCHA key read from `.env`. Tests: `test_workday.py`.
+  browser (`WORKDAY_PROXY=…`/`direct`); NopeCHA key read from `.env`. Tests: `test_workday.py`. **Centene Voluntary
+  Disclosures: Race is REQUIRED and its only non-disclosure option is "Undisclosed (United States of America)"** (added to
+  `_DECLINE_VALUES`; before that every Centene submit stalled on "The field Race is required"). Gender (Female/Male only) is
+  optional → left blank. A select with no decline option logs `workday DEMO-DECLINE no decline picked: … options=[…]`.
 - **Oracle ORC / Alorica** (`strategies/oracle_orc.py`, driver `tools/orc_recon.py`, cron `mass_hiring_apply_orc_cron.py`) — REACHES
   the full Redwood form + Submit. Auth step = email + a Terms AGREEMENT DIALOG (`_tick_terms` clicks `#legal-disclaimer-link`→
   `Agree`, NEVER a country link) + cookie modal (`_dismiss_cookie_banner`) + "Are You Still With Us?" idle modal. `_advance_wizard`

@@ -110,7 +110,11 @@ _DEMOGRAPHIC_RE = re.compile(
 _DECLINE_VALUES = ("I do not wish to answer", "I don't wish to answer",
                    "I do not want to answer", "Prefer not to answer",
                    "Prefer not to say", "Decline to self-identify",
-                   "Decline to answer", "Choose not to disclose", "Do not wish")
+                   "Decline to answer", "Choose not to disclose", "Do not wish",
+                   # Centene's REQUIRED Race list (live 2026-12-10): the only non-disclosure option is
+                   # "Undisclosed (United States of America)" — none of the above matched, Race stayed
+                   # on 'Select One' and "The field Race is required" blocked every Centene submit.
+                   "Undisclosed")
 # Generic leading words that must NEVER be the fuzzy substring we match an option on: a decline
 # value like "I do not wish to answer" split on its FIRST word ("I") substring-matches the FIRST
 # option in a demographic select (e.g. "I am a protected veteran" / "American Indian…"), so a
@@ -1331,7 +1335,7 @@ class WorkdayStrategy(ApplyStrategy):
             return True                                   # unanswered placeholder → decline it
         if re.search(r"do not wish|don.?t wish|decline to|declines to|prefer not|choose not|"
                      r"not a protected|not a veteran|do not want|don.?t want|i am not|i choose not|"
-                     r"no,? i (do not|don.?t)", c):
+                     r"no,? i (do not|don.?t)|\bundisclosed\b", c):
             return False                                  # already a safe decline/negative
         if re.search(r"identify as one or more|one or more of the clas|protected veteran|"
                      r"i am a protected|yes,? i (have|am)|i have a disab", c):
@@ -1374,11 +1378,39 @@ class WorkdayStrategy(ApplyStrategy):
                     if _dbg:
                         logger.info("workday DEMO-DECLINE: label=%r cur=%r -> picked=%s",
                                     label[:40], cur[:40], ok)
+                    if not ok:
+                        # Evidence for the next tenant drift: which options did this select offer?
+                        logger.info("workday DEMO-DECLINE no decline picked: label=%r options=%s",
+                                    label[:40], (await self._wd_select_options(page, key))[:14])
                 elif _dbg:
                     logger.info("workday DEMO-DECLINE: could not tag %r", label[:40])
             except Exception as exc:
                 if _dbg:
                     logger.info("workday DEMO-DECLINE raised for %r: %s", label[:40], exc)
+
+    async def _wd_select_options(self, page: Page, key: str) -> list:
+        """The option texts of the Workday listbox select whose label contains `key` (opened, read,
+        closed — nothing is picked). Diagnostic only; [] on any failure."""
+        texts: list = []
+        try:
+            if not await page.evaluate(_WD_FORCE_TAG_SELECT_JS, key):
+                return []
+            await page.click("button[data-jfwd='1']", timeout=3000)
+            await page.wait_for_timeout(700)
+            texts = await page.evaluate(
+                "()=>{const lb=[...document.querySelectorAll('[role=\"listbox\"],"
+                "[data-automation-id=\"activeListContainer\"]')].filter(e=>e.offsetParent!==null).pop();"
+                "if(!lb) return [];return [...lb.querySelectorAll('[data-automation-id=\"promptOption\"],"
+                "[role=\"option\"]')].map(o=>(o.innerText||'').trim()).filter(Boolean);}")
+        except Exception:
+            pass
+        finally:
+            try:
+                await page.keyboard.press("Escape")
+                await page.eval_on_selector("button[data-jfwd='1']", "e=>e.removeAttribute('data-jfwd')")
+            except Exception:
+                pass
+        return list(dict.fromkeys(texts or []))
 
     async def _fill_wd_select(self, page: Page, label_substr: str, values,
                               allow_first: bool = False) -> bool:

@@ -633,21 +633,52 @@ class HarverAdapter(Adapter):
         return best
 
     async def _pick_chat_response(self, page, q: str, responses: list[str], n: int) -> tuple[int, str]:
-        """Choose the reply for this turn: (1) REPLAY a pre-solved bank answer key (the standard scripted
-        customers are pre-solved), (2) LIVE vision solve, (3) the CS heuristic, (4) a rotating placeholder."""
+        """Choose the reply for this turn — OFFER-OPTIMAL first (the chat sim is SCORED against CS best
+        practice): (1) REPLAY a pre-solved bank answer key (the standard scripted customers are pre-
+        solved), (2) STRONG solve via the shared presolve CS-best-practice rubric on the response TEXTS,
+        banked for instant replay, (3) LIVE vision solve, (4) the CS heuristic, (5) a deterministic
+        first-reply fallback (never a random placeholder, which scored ~zero)."""
+        from backend.tools.assessment_harvester import bank as _bank
+        opt_txt = [f"Response {i + 1}" for i in range(len(responses) or n)]
         try:
-            from backend.tools.assessment_harvester import bank as _bank
             msig = _bank.media_sig(["chat"] * max(1, len(responses) or n))
-            opt_txt = [f"Response {i + 1}" for i in range(len(responses) or n)]
             ak = _bank.answer_for(self.platform, q, opt_txt, msig)
         except Exception:
-            ak = None
+            msig, ak = "", None
         if ak:
             m = re.match(r"\s*response\s*(\d+)", (ak.get("text") or "").strip(), re.I)
             if m and 0 <= int(m.group(1)) - 1 < n:
                 return int(m.group(1)) - 1, "answer_key"
             if isinstance(ak.get("index"), int) and 0 <= ak["index"] < n:
                 return ak["index"], "answer_key"
+        # STRONG offer-optimal pick on the actual response texts (same shared rubric as SJT/personality),
+        # then bank it keyed by the "Response N" option set so a recurrence replays instantly.
+        texts = [r for r in (responses or []) if (r or "").strip()]
+        if len(texts) >= 2:
+            try:
+                from backend.tools.assessment_harvester import presolve
+                if presolve.enabled_for(self.platform):
+                    import asyncio
+                    t = presolve._live_timeout()
+                    pre = await asyncio.wait_for(asyncio.to_thread(
+                        presolve.solve, self.platform, "sjt", q, list(responses), None, t, None, None), t + 5)
+                    bi = None
+                    if pre and pre.get("text"):
+                        bi = next((i for i, r in enumerate(responses) if r == pre["text"]), None)
+                    if bi is None and pre and isinstance(pre.get("index"), int):
+                        nonempty = [i for i, r in enumerate(responses) if (r or "").strip()]
+                        bi = (nonempty[pre["index"]] if 0 <= pre["index"] < len(nonempty) else None)
+                    if bi is not None and 0 <= bi < n:
+                        try:
+                            _bank.set_answer(self.platform, q, opt_txt,
+                                             {"text": f"Response {bi + 1}", "index": bi,
+                                              "source": "presolve_cli", "needs_vision": False,
+                                              "ts": _bank._now()}, msig)
+                        except Exception:
+                            pass
+                        return bi, "presolve"
+            except Exception:
+                pass
         try:
             pick = await self._vision_pick(
                 page, n, "You are a customer-service agent in a live chat. Choose the BEST reply to send "
@@ -659,8 +690,7 @@ class HarverAdapter(Adapter):
         hp = self._heuristic_chat_pick(responses)
         if hp is not None and 0 <= hp < n:
             return hp, "heuristic"
-        self._chat_i = getattr(self, "_chat_i", 0) + 1
-        return self._chat_i % max(1, n), "placeholder"
+        return 0, "fallback"
 
     async def _dismiss_chat_gate(self, page) -> bool:
         """Click the chat intro/practice/tutorial GATE that blocks the real timed sim ('Practice step done →
@@ -865,11 +895,16 @@ class HarverAdapter(Adapter):
             item["qimgs"] = []
             item["_harver_sjt"] = True
             item["_no_llm_solve"] = True   # answer_mcq owns best/worst — skip core's wasted solve_one
-        elif not item.get("options") and "personality" in tl:
+        elif len([o for o in (item.get("options") or []) if (o.get("text") or "").strip()]) <= 2:
             # Personality Questionnaire: a bipolar 6-point forced-choice (stem + left pole [=1] + right
-            # pole [=6] + 6 circles; "answer saves and advances automatically"). GATED on the page title so
-            # a section-end "Assessment completed" transition (which still has the last item's circles in
-            # the DOM) or the NEXT module isn't misread as a personality item.
+            # pole [=6] + 6 circles; "answer saves and advances automatically"). TITLE-INDEPENDENT (like
+            # the chat module): some vacancies title the tab with the company name, not "personality",
+            # and the generic read also extracts the two poles as options, so the old
+            # `not options and "personality" in tl` gate missed BOTH -> every bipolar item went
+            # UNANSWERED (pick=-1) and the assessment never completed. Trust the structural DOM probe
+            # instead: _READ_PERS_JS requires >=5 scale circles and bails with transition:true on an
+            # "assessment completed" page, so running it on the <=2-option signature is safe and leaves
+            # normal multi-option MCQs (SJT/NOA/JK) untouched.
             try:
                 pers = await page.evaluate(self._READ_PERS_JS)
             except Exception as e:

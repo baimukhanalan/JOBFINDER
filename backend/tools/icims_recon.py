@@ -825,6 +825,54 @@ async def _advance(page, root) -> str:
     return "final" if has_final else "none"
 
 
+_ADVANCE_CLICKED = {}
+
+
+async def _real_click_element(page, loc) -> bool:
+    """xdotool REAL-click the centre of an element (hCaptcha accepts real X input but spins on a
+    synthetic Playwright click). Maps the element box -> :98 display px via the window geometry."""
+    try:
+        box = await loc.bounding_box()
+        if not box:
+            return False
+        g = await page.evaluate(
+            "()=>({sx:window.screenX||0,sy:window.screenY||0,"
+            "ch:(window.outerHeight-window.innerHeight)||0,dpr:window.devicePixelRatio||1})")
+        cx = box["x"] + box["width"] / 2.0
+        cy = box["y"] + box["height"] / 2.0
+        dpr = g.get("dpr", 1) or 1
+        dx = round((g.get("sx", 0) + cx) * dpr)
+        dy = round((g.get("sy", 0) + g.get("ch", 0) + cy) * dpr)
+        from backend.tools import captcha_relay as _cr
+        try:
+            await page.bring_to_front()
+        except Exception:
+            pass
+        await asyncio.get_event_loop().run_in_executor(None, _cr._click_real, dx, dy)
+        return True
+    except Exception as e:
+        print(f"[real-click err {type(e).__name__}: {e}]"[:110], flush=True)
+        return False
+
+
+async def _real_click_advance(page, root) -> str:
+    """Find the step Next/Submit (never the FINAL submit) and REAL-click it so a SOLVABLE
+    hCaptcha pops instead of the synthetic-click spinner."""
+    for txt in _ADVANCE_TXT:
+        if _FINAL_SUBMIT_RE.search(txt):
+            continue
+        try:
+            b = root.locator(
+                f'button:has-text("{txt}"), input[type=submit][value="{txt}"], '
+                f'a[role="button"]:has-text("{txt}")').first
+            if await b.count() and await b.is_visible(timeout=500):
+                if await _real_click_element(page, b):
+                    return txt
+        except Exception:
+            continue
+    return "none"
+
+
 async def _residence_ready(root) -> bool:
     """True when NO required Country/State/Province select is still on its placeholder. Submitting the
     profile with State blank just fails validation ('Invalid Data Error') and BURNS a captcha, so we
@@ -1651,9 +1699,18 @@ async def run(job_id: int, url: str | None = None, keep_minutes: int = 20, reuse
                     print("[residence set — advancing THIS tick before re-fill can wipe it]", flush=True)
                 if ICIMS_TG_RELAY and await _step_has_captcha(page):
                     _ensure_tg_relay()
-                    if new_step:
-                        print("[captcha step \u2014 handed to the owner via Telegram; the bot auto-does the rest]", flush=True)
-                    await page.wait_for_timeout(4000)
+                    challenge_up = False
+                    try:
+                        from backend.tools import captcha_relay as _cr
+                        challenge_up = bool(await _cr.visible_popup(page))
+                    except Exception:
+                        pass
+                    if not challenge_up and not _ADVANCE_CLICKED.get(sig):
+                        _ADVANCE_CLICKED[sig] = True
+                        clicked = await _real_click_advance(page, root)
+                        print(f"[captcha step \u2014 bot real-clicked advance ({clicked}); "
+                              f"you solve ONLY the captcha in Telegram]", flush=True)
+                    await page.wait_for_timeout(3000)
                     continue
                 kind = await _advance(page, root)
                 advanced = True

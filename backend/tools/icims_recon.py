@@ -829,27 +829,12 @@ _ADVANCE_CLICKED = {}
 
 
 async def _real_click_element(page, loc) -> bool:
-    """xdotool REAL-click the centre of an element (hCaptcha accepts real X input but spins on a
-    synthetic Playwright click). Maps the element box -> :98 display px via the window geometry."""
+    """Raise OUR X-window, scroll the element to centre, then real xdotool-click it. Delegated to
+    backend.applier.real_input, which handles the shared-:98 window raise + page->display px mapping
+    (a plain page.bring_to_front only raises the TAB, so xdotool hit a co-tenant window)."""
     try:
-        box = await loc.bounding_box()
-        if not box:
-            return False
-        g = await page.evaluate(
-            "()=>({sx:window.screenX||0,sy:window.screenY||0,"
-            "ch:(window.outerHeight-window.innerHeight)||0,dpr:window.devicePixelRatio||1})")
-        cx = box["x"] + box["width"] / 2.0
-        cy = box["y"] + box["height"] / 2.0
-        dpr = g.get("dpr", 1) or 1
-        dx = round((g.get("sx", 0) + cx) * dpr)
-        dy = round((g.get("sy", 0) + g.get("ch", 0) + cy) * dpr)
-        from backend.tools import captcha_relay as _cr
-        try:
-            await page.bring_to_front()
-        except Exception:
-            pass
-        await asyncio.get_event_loop().run_in_executor(None, _cr._click_real, dx, dy)
-        return True
+        from backend.applier import real_input
+        return bool(await real_input.click_loc(page, loc))
     except Exception as e:
         print(f"[real-click err {type(e).__name__}: {e}]"[:110], flush=True)
         return False

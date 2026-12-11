@@ -25,18 +25,20 @@ later register submits ride the trust — see icims_recon's warm-profile path.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
+import json
 import subprocess
 import time
 
 logger = logging.getLogger(__name__)
 
 _NEUTRAL_CWD = os.path.join(os.path.expanduser("~"), ".cache", "jf_claude_cli")
-_SYSTEM = ("You identify which tiles of an image-selection CAPTCHA match an instruction. "
-           "Use the Read tool only to view the image path in the message. Output exactly the "
-           "format the message asks for and nothing else.")
+_SYSTEM = ("You solve image-selection CAPTCHA challenges by careful visual reasoning. "
+           "An hCaptcha challenge image is attached to the message. Reason through the "
+           "steps the message asks for, then answer in the exact format requested.")
 
 
 def enabled() -> bool:
@@ -45,50 +47,131 @@ def enabled() -> bool:
 
 
 def _model() -> str:
-    # The task's directive is sonnet (better image reasoning than haiku); overridable.
-    return (os.getenv("ICIMS_VISION_MODEL") or "sonnet").strip()
+    # Vision runs on the owner's Codex/GPT account; terra = best image reasoning per $.
+    return (os.getenv("ICIMS_VISION_MODEL") or "gpt-5.6-terra").strip()
+
+
+def _reroll_after() -> int:
+    """How many consecutive clickable rounds may fail to clear the challenge before we stop
+    re-solving the SAME puzzle and click Refresh to roll a fresh (hopefully easier) one.
+    Env-tunable (ICIMS_VISION_REROLL_AFTER), default 3, floored at 1."""
+    try:
+        v = int((os.getenv("ICIMS_VISION_REROLL_AFTER") or "3").strip())
+    except Exception:
+        v = 3
+    return max(1, v)
 
 
 def _bin() -> str | None:
     import shutil
-    b = shutil.which("claude")
+    b = shutil.which("codex")
     if b:
         return b
-    for c in (os.path.expanduser("~/.local/bin/claude"), "/usr/local/bin/claude"):
+    for c in ("/usr/bin/codex", "/usr/local/bin/codex", os.path.expanduser("~/.local/bin/codex")):
         if os.path.exists(c):
             return c
     return None
 
 
-def _run_vision(image_path: str, instruction: str, timeout: float = 90.0) -> str | None:
-    """Ask the local `claude -p` CLI (subscription creds, no API credit) to read `image_path`
-    and answer `instruction`. ISOLATED: a neutral cwd + no setting-sources/MCP/session so the
-    repo CLAUDE.md (~131k tokens) is never loaded — the harvester's measured ~2k/call posture.
-    Returns the raw text, or None. Never raises."""
+def _run_vision(image_path: str, instruction: str, timeout: float = 120.0) -> str | None:
+    """Ask the owner's Codex/GPT account (`codex exec -i`) to read `image_path` and answer
+    `instruction`. The Claude subscription died 2026-12-10, so every LLM call (this one too) now
+    runs on the owner's ChatGPT account (HOME=/home/programmer -> ~/.codex/auth.json). The image
+    is attached with -i; output is stream-json, the answer is the last agent_message. Never raises."""
     b = _bin()
     if not b:
         return None
     image_path = os.path.abspath(image_path)
     if not os.path.exists(image_path):
         return None
-    prompt = f"Read the image file {image_path}. {instruction}"
+    prompt = _SYSTEM + chr(10) + chr(10) + instruction + chr(10) + "Answer on a single line, nothing else."
     env = dict(os.environ)
-    env["PATH"] = os.path.expanduser("~/.local/bin") + ":" + env.get("PATH", "")
+    env["HOME"] = (os.getenv("CODEX_HOME_ACCOUNT") or "/home/programmer").strip()
+    env["PATH"] = "/usr/bin:/usr/local/bin:" + env.get("PATH", "")
     try:
         os.makedirs(_NEUTRAL_CWD, exist_ok=True)
         p = subprocess.run(
-            [b, "-p", prompt, "--tools", "Read", "--allowedTools", "Read", "--setting-sources", "",
-             "--strict-mcp-config", "--no-session-persistence", "--system-prompt", _SYSTEM,
-             "--model", _model()],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            [b, "exec", "--skip-git-repo-check", "--sandbox", "read-only",
+             "-C", _NEUTRAL_CWD, "-c", "check_for_update_on_startup=false",
+             "-c", "model_reasoning_effort=medium", "-m", _model(),
+             "-i", image_path, "--json", "-"],
+            input=prompt, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=env, timeout=timeout, text=True, cwd=_NEUTRAL_CWD)
-        return (p.stdout or "").strip() or None
     except subprocess.TimeoutExpired:
-        logger.info("hcaptcha-vision: claude-cli timeout after %.0fs", timeout)
+        logger.info("hcaptcha-vision: codex timeout after %.0fs", timeout)
         return None
     except Exception as exc:
-        logger.info("hcaptcha-vision: claude-cli failed: %s", str(exc)[:140])
+        logger.info("hcaptcha-vision: codex failed: %s", str(exc)[:140])
         return None
+    answer = None
+    for line in (p.stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        item = ev.get("item") or {}
+        if item.get("type") == "agent_message" and item.get("text"):
+            answer = str(item["text"]).strip()
+    if answer is None and p.returncode != 0:
+        logger.info("hcaptcha-vision: codex rc=%s err=%s", p.returncode, (p.stderr or "")[:140])
+    return answer or None
+
+
+# ---- REAL X input (xdotool) ----------------------------------------------------
+# hCaptcha's behavioural layer REJECTS synthetic CDP/Playwright mouse events — a bot-driven click
+# parks the challenge and the pick never registers (the same finding that drives captcha_relay's
+# human path). So every click ON the hCaptcha iframe (tiles, canvas points, Submit/Refresh, the
+# checkbox) goes through REAL X events via xdotool, reusing captcha_relay._click_real and the exact
+# page->:98-display geometry proven in icims_recon._real_click_element. Set ICIMS_VISION_REAL_CLICK=0
+# to fall back to the old synthetic path (kept only for A/B pass-rate measurement).
+def _real_click_enabled() -> bool:
+    return (os.getenv("ICIMS_VISION_REAL_CLICK") or "1").strip().lower() in ("1", "true", "yes", "on")
+
+
+async def _real_click(page, px: float, py: float) -> bool:
+    """Real X click at a PAGE coordinate (viewport-relative). Maps page px -> :98 display px via the
+    window geometry (screenX/screenY + top chrome height, scaled by devicePixelRatio), brings the
+    automation browser to the front, then xdotool-clicks. Never raises."""
+    try:
+        g = await page.evaluate(
+            "()=>({sx:window.screenX||0,sy:window.screenY||0,"
+            "ch:(window.outerHeight-window.innerHeight)||0,dpr:window.devicePixelRatio||1})")
+        dpr = g.get("dpr", 1) or 1
+        dx = round((g.get("sx", 0) + px) * dpr)
+        dy = round((g.get("sy", 0) + g.get("ch", 0) + py) * dpr)
+        from backend.tools import captcha_relay as _cr
+        try:
+            await page.bring_to_front()
+        except Exception:
+            pass
+        await asyncio.get_event_loop().run_in_executor(None, _cr._click_real, dx, dy)
+        return True
+    except Exception as e:
+        logger.info("hcaptcha-vision: real-click err %s", str(e)[:90])
+        return False
+
+
+async def _click_loc(page, loc, *, delay_lo: int = 40, delay_hi: int = 120) -> bool:
+    """Click the CENTRE of a locator with REAL X input (its bounding_box() is page coords, incl. the
+    nested-iframe offsets Playwright adds). Falls back to a synthetic Playwright click when real-click
+    is disabled or the box can't be measured. Never raises."""
+    import random
+    try:
+        if _real_click_enabled():
+            box = await loc.bounding_box()
+            if box and box.get("width") and box.get("height"):
+                cx = box["x"] + box["width"] / 2.0
+                cy = box["y"] + box["height"] / 2.0
+                if await _real_click(page, cx, cy):
+                    return True
+        await loc.click(timeout=4000, delay=random.randint(delay_lo, delay_hi))
+        return True
+    except Exception as exc:
+        logger.info("hcaptcha-vision: click failed: %s", str(exc)[:90])
+        return False
 
 
 # ---- challenge-frame discovery -------------------------------------------------
@@ -158,8 +241,22 @@ def _cols_from_style(cols: str, n: int) -> int:
     return max(1, r)
 
 
+def _answer_tail(out: str | None) -> str | None:
+    """The improved prompts make the model reason step by step (enumerate each object, judge each)
+    and put only the final pick on a line prefixed `ANSWER:`. Return the text AFTER the last such
+    marker so the coordinates/numbers in the enumeration reasoning are never mistaken for the pick.
+    No marker (e.g. the legacy terse replies, or the unit-test fixtures) => the whole string."""
+    if not out:
+        return out
+    marks = list(re.finditer(r"answer\s*:", out, re.I))
+    if marks:
+        return out[marks[-1].end():]
+    return out
+
+
 def _parse_tile_nums(out: str | None, n: int) -> list[int]:
     """Parse the model's answer ('1,4,7' / 'none') into 0-based tile indices in range."""
+    out = _answer_tail(out)
     if not out:
         return []
     low = out.strip().lower()
@@ -175,6 +272,7 @@ def _parse_tile_nums(out: str | None, n: int) -> list[int]:
 
 def _parse_points(out: str | None):
     """Parse fractional click points '(0.33,0.50) (0.8,0.2)' into [(fx,fy),...]."""
+    out = _answer_tail(out)
     if not out:
         return []
     pts = []
@@ -221,30 +319,30 @@ _UNSUPPORTED_RE = re.compile(r"\bdrag|\brotat|\bslide\b|connect the|draw a|\btra
                              r"complete a line|matching (animals|tiles)", re.I)
 
 
-async def _refresh_challenge(fr) -> bool:
-    """Click hCaptcha's refresh control to roll a new challenge. Returns True if clicked."""
+async def _refresh_challenge(page, fr) -> bool:
+    """REAL-click hCaptcha's refresh control to roll a new challenge. Returns True if clicked."""
     try:
         b = fr.locator(".refresh.button, .refresh, [aria-label*='refresh' i], [title*='refresh' i]").first
         if await b.count():
-            await b.click(timeout=3000)
-            return True
+            return await _click_loc(page, b)
     except Exception:
         pass
     return False
 
 
 async def _click_submit(page, fr) -> None:
-    """Click the challenge's submit/verify/skip button (frame-local)."""
+    """REAL-click the challenge's submit/verify/skip button (frame-local)."""
     try:
         b = fr.locator(".button-submit").first
         if await b.count():
-            await b.click(timeout=4000)
+            await _click_loc(page, b)
             return
     except Exception:
         pass
     try:
-        await fr.locator("button:has-text('Verify'), button:has-text('Next'), button:has-text('Skip')"
-                         ).first.click(timeout=3000)
+        b2 = fr.locator("button:has-text('Verify'), button:has-text('Next'), button:has-text('Skip')").first
+        if await b2.count():
+            await _click_loc(page, b2)
     except Exception:
         pass
 
@@ -272,11 +370,15 @@ async def solve(page, *, shotdir: str | None = None, max_rounds: int = 6, stats:
         cfr = _checkbox_frame(page)
         if cfr:
             try:
-                await cfr.locator("#checkbox, [role=checkbox]").first.click(timeout=4000)
-                await page.wait_for_timeout(2500)
+                cb = cfr.locator("#checkbox, [role=checkbox]").first
+                if await cb.count():
+                    await _click_loc(page, cb)
+                    await page.wait_for_timeout(2500)
             except Exception:
                 pass
 
+    reroll_after = _reroll_after()   # reroll a stuck CLICKABLE puzzle after this many non-clearing rounds
+    stuck = 0                        # consecutive clickable rounds that did not clear the challenge
     for rnd in range(max_rounds):
         fr = _challenge_frame(page)
         if not fr or not await challenge_showing(page):
@@ -295,8 +397,24 @@ async def solve(page, *, shotdir: str | None = None, max_rounds: int = 6, stats:
             if stats is not None:
                 stats["panels"].append({"prompt": prompt[:60], "refreshed": True})
                 stats["rounds"] += 1
-            if not await _refresh_challenge(fr):
+            if not await _refresh_challenge(page, fr):
                 return False   # can't refresh and can't solve a drag -> give up to the human
+            stuck = 0
+            await page.wait_for_timeout(2500)
+            continue
+        # CLICKABLE but we've already failed to clear this family `reroll_after` times — the ambiguous
+        # object-classification puzzles ("the item that uses electricity") can burn every round on a
+        # wrong pick. Roll a fresh (hopefully easier) challenge instead of re-solving the same one.
+        # Still bounded by max_rounds, and `stuck` resets so we don't refresh-loop.
+        if stuck >= reroll_after:
+            logger.info("hcaptcha-vision round %d: %d clickable rounds didn't clear '%s' -> reroll",
+                        rnd, stuck, prompt[:50])
+            if stats is not None:
+                stats["rounds"] += 1
+                stats["panels"].append({"prompt": prompt[:60], "rerolled": True, "after": stuck})
+            if not await _refresh_challenge(page, fr):
+                break   # no refresh control -> stop re-solving the same puzzle, hand to the human
+            stuck = 0
             await page.wait_for_timeout(2500)
             continue
         shot = os.path.join(shotdir or _NEUTRAL_CWD, f"hc_round_{int(time.time())}_{rnd}.png")
@@ -312,11 +430,15 @@ async def solve(page, *, shotdir: str | None = None, max_rounds: int = 6, stats:
         if n >= 4:
             # GRID path
             cols = _cols_from_style(info.get("cols") or "", n)
-            instr = (f"It is an hCaptcha tile challenge. The instruction shown is: \"{prompt}\". "
-                     f"There are {n} tiles in a grid with {cols} tiles per row, numbered 1 to {n} "
-                     f"left-to-right then top-to-bottom. List ONLY the numbers of the tiles that "
-                     f"clearly match the instruction, comma-separated (e.g. 1,5,9). If none match, "
-                     f"reply exactly: none")
+            instr = (f"This is an hCaptcha tile challenge. Work through it carefully, do not skip a step:\n"
+                     f"1. The instruction is: \"{prompt}\". Restate the literal thing it asks for.\n"
+                     f"2. There are {n} tiles in a grid with {cols} tiles per row, numbered 1 to {n} "
+                     f"left-to-right then top-to-bottom. For EACH numbered tile, name what it shows.\n"
+                     f"3. For each tile decide yes/no whether its content clearly and literally matches "
+                     f"the instruction. Include only confident matches; when unsure, leave it out.\n"
+                     f"Then, on the FINAL line only, output exactly:\n"
+                     f"ANSWER: <comma-separated tile numbers, e.g. 1,5,9>\n"
+                     f"If no tile matches, make the final line exactly `ANSWER: none`.")
             out = _run_vision(shot, instr, timeout=round_timeout)
             picks = _parse_tile_nums(out, n)
             logger.info("hcaptcha-vision round %d: '%s' n=%d -> %s (raw %r)",
@@ -326,8 +448,11 @@ async def solve(page, *, shotdir: str | None = None, max_rounds: int = 6, stats:
             for idx in picks:
                 try:
                     tile = fr.locator(".task-image").nth(idx)
-                    await tile.scroll_into_view_if_needed(timeout=2000)
-                    await tile.click(timeout=4000, delay=random.randint(40, 120))
+                    try:
+                        await tile.scroll_into_view_if_needed(timeout=2000)
+                    except Exception:
+                        pass
+                    await _click_loc(page, tile)   # REAL X click (synthetic clicks are rejected)
                     await page.wait_for_timeout(random.randint(180, 480))
                 except Exception as exc:
                     logger.info("hcaptcha-vision: tile %d click failed: %s", idx + 1, str(exc)[:80])
@@ -352,12 +477,23 @@ async def solve(page, *, shotdir: str | None = None, max_rounds: int = 6, stats:
                     await cloc.screenshot(path=shot, timeout=8000)
                 except Exception:
                     pass
-            instr = (f"This is one image from an hCaptcha visual challenge showing several small "
-                     f"cartoon objects. The task is: \"{prompt}\". Reply with the click coordinate of "
-                     f"the CENTRE of the single object that best matches, as (fx,fy) fractions of the "
-                     f"image width and height, each between 0 and 1 (e.g. (0.32,0.68)). If the task "
-                     f"clearly needs several, give one point per object, space-separated. "
-                     f"If nothing matches, reply exactly: none")
+            instr = (f"This is one image from an hCaptcha visual challenge: a short instruction in a "
+                     f"coloured bar at the top, and several small cartoon objects scattered on a "
+                     f"textured background below it. Solve it by reasoning step by step, and DO NOT "
+                     f"skip a step:\n"
+                     f"1. The instruction is: \"{prompt}\". Restate the literal thing it asks for.\n"
+                     f"2. Enumerate EVERY distinct cartoon object below the bar, one per line, as "
+                     f"`<name> (fx,fy)` where fx,fy are that object's CENTRE as fractions (0-1) of the "
+                     f"full image width and height. Name what each object actually is, not what it "
+                     f"merely resembles (e.g. headphones vs a backpack, an iron vs a tent).\n"
+                     f"3. For EACH object, say yes/no whether it literally and specifically satisfies "
+                     f"the instruction. Judge by what the object IS, not loose association.\n"
+                     f"4. Pick the SINGLE best-matching object (or each one, only if the instruction "
+                     f"clearly needs several). Prefer the one unmistakable match over several weak ones.\n"
+                     f"Then, on the FINAL line only, output exactly:\n"
+                     f"ANSWER: (fx,fy)\n"
+                     f"giving one point per chosen object (space-separated). If truly nothing matches, "
+                     f"make the final line exactly `ANSWER: none`.")
             out = _run_vision(shot, instr, timeout=round_timeout)
             pts = _parse_points(out)
             logger.info("hcaptcha-vision round %d (canvas): '%s' box=%s -> %s (raw %r)",
@@ -369,17 +505,28 @@ async def solve(page, *, shotdir: str | None = None, max_rounds: int = 6, stats:
                     try:
                         px = box["x"] + fx * box["width"]
                         py = box["y"] + fy * box["height"]
-                        if _filler:
-                            try:
-                                await _filler.human_mouse_path(page, (px - 70, py - 50), (px, py))
-                            except Exception:
-                                pass
-                        await page.mouse.click(px, py, delay=random.randint(40, 110))
+                        clicked = False
+                        if _real_click_enabled():
+                            clicked = await _real_click(page, px, py)   # REAL X click
+                        if not clicked:
+                            # synthetic fallback (ICIMS_VISION_REAL_CLICK=0 or geometry unavailable)
+                            if _filler:
+                                try:
+                                    await _filler.human_mouse_path(page, (px - 70, py - 50), (px, py))
+                                except Exception:
+                                    pass
+                            await page.mouse.click(px, py, delay=random.randint(40, 110))
                         await page.wait_for_timeout(random.randint(260, 560))
                     except Exception:
                         continue
         await _click_submit(page, fr)
         await page.wait_for_timeout(2800)
+        # This clickable round is done. If it cleared the challenge, the next loop top returns True;
+        # if it did NOT, count it so a run of wrong picks on the same puzzle eventually triggers a reroll.
+        if await challenge_showing(page):
+            stuck += 1
+        else:
+            stuck = 0
 
     # done looping — did it clear?
     cleared = not await challenge_showing(page)

@@ -602,7 +602,7 @@ does assessment".** **Concentrix is LIVE end-to-end** (create-account NO reCAPTC
     `icims_recon._wait_human`: when the register hCaptcha fires it screenshots the challenge, asks the LOCAL `claude -p` vision
     CLI (subscription creds, ISOLATED neutral-cwd call = ~2k tokens, no API credit) which object/tile matches, clicks it (canvas
     type → `canvas.challenge-view` `bounding_box()` page-coord + element screenshot so the model's fractions map 1:1 across the
-    nested iframes; grid type → `.task-image` tile index), loops each panel, then the human-wait is the fallback. **LIVE-PROVEN
+    nested iframes; grid type → `.task-image` tile index), loops each panel, then the human-wait is the fallback. **Clicks are REAL X events via xdotool** (`_real_click`/`_click_loc`, reusing `captcha_relay._click_real` + the `icims_recon._real_click_element` page→:98 geometry) — hCaptcha REJECTS synthetic CDP/Playwright clicks (tiles, canvas points, Submit/Refresh, the checkbox all go through xdotool); `ICIMS_VISION_REAL_CLICK=0` reverts to the synthetic path for A/B pass-rate measurement. Vision runs on Codex (`codex exec -i`, `ICIMS_VISION_MODEL`=gpt-5.6-terra). **LIVE-PROVEN
     2026-12-10: cleared the TP register hCaptcha to the password step, ~4/5 (80%) over cold fresh-profile drives on DIRECT.**
     Fails on hCaptcha DRAG/"complete a line"/rotate types (`_UNSUPPORTED_RE` → clicks REFRESH to re-roll a clickable one) and on
     escalating ambiguous "select the item that uses electricity" sequences. Tests: `test_hcaptcha_vision.py`.

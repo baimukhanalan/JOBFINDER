@@ -381,12 +381,12 @@ def _send_tg_captcha(token: str) -> bool:
         return True
     try:
         import httpx as _httpx
-        tok = os.getenv("TELEGRAM_BOT_TOKEN")
-        chat = os.getenv("TELEGRAM_CHAT_ID")
+        tok = os.getenv("CAPTCHA_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
+        chat = os.getenv("CAPTCHA_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID")
         try:
             from backend.config import settings
-            tok = getattr(settings, "telegram_bot_token", None) or tok
-            chat = getattr(settings, "telegram_chat_id", None) or chat
+            tok = os.getenv("CAPTCHA_BOT_TOKEN") or getattr(settings, "telegram_bot_token", None) or tok
+            chat = os.getenv("CAPTCHA_CHAT_ID") or getattr(settings, "telegram_chat_id", None) or chat
         except Exception:
             pass
         if not tok or not chat:

@@ -105,6 +105,31 @@ VISION_SOLVE = os.getenv("ICIMS_VISION_SOLVE", "0").strip().lower() in ("1", "tr
 # profile's later register submits can pass with an easier/absent challenge. Honors ICIMS_PROFILE_DIR.
 ICIMS_WARM_PROFILE = os.getenv("ICIMS_WARM_PROFILE", "0").strip().lower() in ("1", "true", "yes", "on")
 
+# ICIMS_WARM_IDENTITY=1 (default OFF): PIN ONE persona for every TP job instead of a fresh account
+# per job. The register hCaptcha is a per-ACCOUNT-CREATION gate, so a fresh identity each job means a
+# captcha each job. Pinning one identity + a persistent profile (ICIMS_PROFILE_DIR) means iCIMS sees a
+# RETURNING, logged-in candidate: the email-first register wall (and its captcha) only fires on the
+# ONE seed registration; every later job applies through the existing session with no register wall.
+# The pinned persona (profile_id + a source jobid holding its resume.pdf/persona.json) lives in
+# backend/data/icims_warm_identity.json. Run with --workers 1 (a shared profile can't be opened twice).
+ICIMS_WARM_IDENTITY_FILE = os.getenv("ICIMS_WARM_IDENTITY_FILE") or os.path.join(
+    REPO, "backend", "data", "icims_warm_identity.json")
+
+
+def _warm_identity():
+    """Return (persona_dir, profile_id) for the pinned warm identity, or None when not armed."""
+    if os.getenv("ICIMS_WARM_IDENTITY", "0").strip().lower() not in ("1", "true", "yes", "on"):
+        return None
+    try:
+        d = json.loads(open(ICIMS_WARM_IDENTITY_FILE, encoding="utf-8").read())
+    except Exception:
+        return None
+    pdir = d.get("persona_dir")
+    pid = d.get("profile_id")
+    if pdir and os.path.exists(os.path.join(pdir, "persona.json")) and os.path.exists(os.path.join(pdir, "resume.pdf")):
+        return pdir, (pid or os.path.basename(os.path.dirname(pdir)))
+    return None
+
 # Teleperformance US remote-hire allow-list (38 states), confirmed verbatim on two live postings
 # (recon 2026-08-31). The synthetic persona's claimed residence MUST be one of these. Excluded:
 # AK CA CO CT HI MA NH NY OR RI VT WA + DC/territories. The live dropdown we capture is the
@@ -985,7 +1010,12 @@ def _build_persona(row: dict, reuse: bool = True) -> dict:
     full, code, city, zc = _pick_state(row.get("title") or "", row.get("location_raw") or row.get("location") or "")
     jobid = f"mh_{row['id']}"
     pdir = None
-    if reuse:
+    profile_id = None
+    _warm = _warm_identity()
+    if _warm:
+        pdir, profile_id = _warm
+        print(f"[warm identity {profile_id} — pinned, returning candidate, no re-register]", flush=True)
+    if pdir is None and reuse:
         cands = sorted(glob.glob(str(Path(PREFILL_ROOT) / "demo_*" / jobid / "persona.json")),
                        key=os.path.getmtime, reverse=True)
         for c in cands:

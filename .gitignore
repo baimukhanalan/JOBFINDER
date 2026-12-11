@@ -18,6 +18,7 @@ backend/data/us_egress_cache.json
 # Runtime cache — rebuilt by `mass_hiring.collect()` / `everify_employers --refresh` (public data)
 backend/data/everify_employers.json
 backend/data/shl_answer_bank.json
+backend/data/hcaptcha_bank.json
 backend/data/shl_assess_state.json
 backend/data/shl_assess_done.json
 backend/data/shl_assess_runner.lock

@@ -228,6 +228,30 @@ def _cols_from_style(cols: str, n: int) -> int:
     return max(1, r)
 
 
+def _bank_enabled() -> bool:
+    """No-AI replay bank ON by default (the whole point); ICIMS_VISION_BANK=0 kills it."""
+    return (os.getenv("ICIMS_VISION_BANK") or "1").strip().lower() in ("1", "true", "yes", "on")
+
+
+async def _tile_image_urls(fr):
+    """Per-tile background-image URLs in `.task-image` order (same order as the click indices), for
+    the no-AI bank key. Empty list on any failure; a '' entry means that tile's image was unreadable."""
+    try:
+        return await fr.evaluate(r"""()=>{
+          const out=[];
+          for(const t of document.querySelectorAll('.task-image')){
+            const im=t.querySelector('.image')||t;
+            let bg='';
+            try{bg=getComputedStyle(im).backgroundImage||'';}catch(e){}
+            const m=bg.match(/url\(["']?(.*?)["']?\)/);
+            out.push(m?m[1]:'');
+          }
+          return out;
+        }""")
+    except Exception:
+        return []
+
+
 def _answer_tail(out: str | None) -> str | None:
     """The improved prompts make the model reason step by step (enumerate each object, judge each)
     and put only the final pick on a line prefixed `ANSWER:`. Return the text AFTER the last such
@@ -415,23 +439,47 @@ async def solve(page, *, shotdir: str | None = None, max_rounds: int = 6, stats:
             continue
 
         if n >= 4:
-            # GRID path
+            # GRID path — try the NO-AI bank first (per-tile labels keyed by image URL), and only
+            # call the vision solver for a panel the bank can't fully resolve (then write it back).
             cols = _cols_from_style(info.get("cols") or "", n)
-            instr = (f"This is an hCaptcha tile challenge. Work through it carefully, do not skip a step:\n"
-                     f"1. The instruction is: \"{prompt}\". Restate the literal thing it asks for.\n"
-                     f"2. There are {n} tiles in a grid with {cols} tiles per row, numbered 1 to {n} "
-                     f"left-to-right then top-to-bottom. For EACH numbered tile, name what it shows.\n"
-                     f"3. For each tile decide yes/no whether its content clearly and literally matches "
-                     f"the instruction. Include only confident matches; when unsure, leave it out.\n"
-                     f"Then, on the FINAL line only, output exactly:\n"
-                     f"ANSWER: <comma-separated tile numbers, e.g. 1,5,9>\n"
-                     f"If no tile matches, make the final line exactly `ANSWER: none`.")
-            out = _run_vision(shot, instr, timeout=round_timeout)
-            picks = _parse_tile_nums(out, n)
-            logger.info("hcaptcha-vision round %d: '%s' n=%d -> %s (raw %r)",
-                        rnd, prompt[:50], n, [p + 1 for p in picks], (out or "")[:60])
+            out = None
+            picks = []
+            source = "vision"
+            tile_urls = await _tile_image_urls(fr) if _bank_enabled() else []
+            have_urls = bool(tile_urls) and len(tile_urls) == n
+            if _bank_enabled() and have_urls:
+                try:
+                    from backend.applier import hcaptcha_bank
+                    b_picks, unknown, coverage = hcaptcha_bank.classify_tiles(prompt, tile_urls)
+                    if not unknown:                       # whole panel known -> ZERO-AI replay
+                        picks = b_picks
+                        source = "bank"
+                except Exception as e:
+                    logger.info("hcaptcha-vision: bank lookup err %s", str(e)[:80])
+            if source != "bank":
+                instr = (f"This is an hCaptcha tile challenge. Work through it carefully, do not skip a step:\n"
+                         f"1. The instruction is: \"{prompt}\". Restate the literal thing it asks for.\n"
+                         f"2. There are {n} tiles in a grid with {cols} tiles per row, numbered 1 to {n} "
+                         f"left-to-right then top-to-bottom. For EACH numbered tile, name what it shows.\n"
+                         f"3. For each tile decide yes/no whether its content clearly and literally matches "
+                         f"the instruction. Include only confident matches; when unsure, leave it out.\n"
+                         f"Then, on the FINAL line only, output exactly:\n"
+                         f"ANSWER: <comma-separated tile numbers, e.g. 1,5,9>\n"
+                         f"If no tile matches, make the final line exactly `ANSWER: none`.")
+                out = _run_vision(shot, instr, timeout=round_timeout)
+                picks = _parse_tile_nums(out, n)
+                # write back EVERY tile verdict so the next identical panel replays with no AI
+                if _bank_enabled() and have_urls:
+                    try:
+                        from backend.applier import hcaptcha_bank
+                        hcaptcha_bank.record_panel(prompt, tile_urls, picks)
+                    except Exception:
+                        pass
+            logger.info("hcaptcha-vision round %d [%s]: '%s' n=%d -> %s (raw %r)",
+                        rnd, source, prompt[:50], n, [p + 1 for p in picks], (out or "")[:60])
             if stats is not None:
-                stats["panels"].append({"prompt": prompt[:60], "n": n, "picks": [p + 1 for p in picks]})
+                stats["panels"].append({"prompt": prompt[:60], "n": n,
+                                        "picks": [p + 1 for p in picks], "source": source})
             for idx in picks:
                 try:
                     tile = fr.locator(".task-image").nth(idx)

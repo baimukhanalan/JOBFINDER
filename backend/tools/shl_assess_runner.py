@@ -166,7 +166,22 @@ async def run_one(name: str, link: str, *, max_retries: int = 6) -> str:
     last = "?"
     for attempt in range(1, max_retries + 1):
         async with async_playwright() as p:
-            _launch = {"headless": False, "args": ["--no-sandbox"], "timeout": 60000}
+            # Fake camera + mic (same masking as the harvester): SHL/Maximus landing pages can
+            # gate behind a getUserMedia / device check — without a synthetic device the headful
+            # Chromium shows a permission prompt and the flow stalls ("no forward control").
+            _fake_args = ["--no-sandbox", "--use-fake-ui-for-media-stream",
+                          "--use-fake-device-for-media-stream",
+                          "--autoplay-policy=no-user-gesture-required"]
+            try:
+                from backend.tools.assessment_harvester import assets as _assets
+                _a = _assets.ensure_assets()
+                if _a.get("audio"):
+                    _fake_args.append(f"--use-file-for-fake-audio-capture={_a['audio']}")
+                if _a.get("video"):
+                    _fake_args.append(f"--use-file-for-fake-video-capture={_a['video']}")
+            except Exception:
+                pass
+            _launch = {"headless": False, "args": _fake_args, "timeout": 60000}
             _px = _shl_proxy(name, attempt)
             if _px:
                 _launch["proxy"] = _px

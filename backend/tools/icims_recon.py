@@ -76,6 +76,9 @@ NOPECHA = os.getenv("ICIMS_NOPECHA", "1").strip().lower() in ("1", "true", "yes"
 # (captcha.systeam.kz / noVNC) — used only when NopeCHA is off/failing. Default OFF now that the
 # extension solves captchas, so the bot auto-advances.
 RELAY_DRIVE = os.getenv("ICIMS_RELAY_DRIVE", "0").strip().lower() in ("1", "true", "yes", "on")
+# ICIMS_TG_RELAY=1: on a captcha, DM the owner a Telegram button opening the tokenised,
+# password-free /cap/ relay so they solve it by tapping from Telegram; server otherwise autonomous.
+ICIMS_TG_RELAY = os.getenv("ICIMS_TG_RELAY", "0").strip().lower() in ("1", "true", "yes", "on")
 
 # ICIMS_STEALTH=1 (default OFF): apply the repo's proven anti-automation browser posture to the TP
 # headful drive — the SAME stack that drops Ashby's reCAPTCHA-v3 risk score (applier/browser.py +
@@ -368,6 +371,62 @@ async def _find_in_frames(page, make_locator, timeout: int = 40):
     return None, None
 
 
+_TG_CAPTCHA_SENT = [False]
+
+
+def _send_tg_captcha(token: str) -> bool:
+    """DM the owner a Telegram button opening the tokenised /cap/ relay (no password). Once per run.
+    Uses TELEGRAM_BOT_TOKEN (the owner's @autocaptcherbot) — the IV bot can't reach the owner chat."""
+    if _TG_CAPTCHA_SENT[0]:
+        return True
+    try:
+        import httpx as _httpx
+        tok = os.getenv("TELEGRAM_BOT_TOKEN")
+        chat = os.getenv("TELEGRAM_CHAT_ID")
+        try:
+            from backend.config import settings
+            tok = getattr(settings, "telegram_bot_token", None) or tok
+            chat = getattr(settings, "telegram_chat_id", None) or chat
+        except Exception:
+            pass
+        if not tok or not chat:
+            return False
+        url = f"https://captcha.systeam.kz/cap/?k={token}"
+        r = _httpx.post(
+            f"https://api.telegram.org/bot{tok}/sendMessage",
+            json={
+                "chat_id": int(chat),
+                "text": "🧩 TP: нужна капча. Открой и реши её, тапая прямо по экрану — это реальные клики в браузере. Сам жми Next/Submit.",
+                "reply_markup": {"inline_keyboard": [[{"text": "🧩 Решить капчу", "url": url}]]},
+            },
+            timeout=10,
+        )
+        ok = bool(r.json().get("ok"))
+        _TG_CAPTCHA_SENT[0] = ok
+        return ok
+    except Exception as e:
+        print(f"[tg captcha send err {type(e).__name__}: {e}]"[:120], flush=True)
+        return False
+
+
+_RELAY_TOKEN = [None]
+
+
+def _ensure_tg_relay():
+    """Once per run: mint a token, arm the /cap/ relay with it, DM the owner the button."""
+    if not ICIMS_TG_RELAY or _TG_CAPTCHA_SENT[0]:
+        return
+    try:
+        import secrets as _secrets
+        from backend.tools import captcha_relay as _cr
+        tok = _RELAY_TOKEN[0] or _secrets.token_urlsafe(16)
+        _RELAY_TOKEN[0] = tok
+        _cr.set_token(tok)
+        _send_tg_captcha(tok)
+    except Exception as e:
+        print(f"[tg relay err {type(e).__name__}: {e}]"[:120], flush=True)
+
+
 async def _wait_human(page, label: str, recon_dir: str, recon: list, idx: list, timeout: int = 1200) -> bool:
     """If a captcha is up, try the FREE in-house vision solver first (ICIMS_VISION_SOLVE), then — if
     it can't clear it — ask the human (in noVNC / phone relay) and poll until it clears."""
@@ -394,6 +453,7 @@ async def _wait_human(page, label: str, recon_dir: str, recon: list, idx: list, 
             print(f"[vision-solve err {type(e).__name__}: {e}]"[:140], flush=True)
     if not await _has_captcha(page):
         return True
+    _ensure_tg_relay()
     print(f"\n########## CAPTCHA — SOLVE IT FROM YOUR PHONE: https://captcha.systeam.kz/ "
           f"(user job2026)  [noVNC fallback: https://jobs.systeam.kz/vnc/vnc.html?path=vnc/websockify"
           f"&autoconnect=true&resize=scale] ##########\n", flush=True)
@@ -1518,6 +1578,7 @@ async def run(job_id: int, url: str | None = None, keep_minutes: int = 20, reuse
                 #     it only fills. Otherwise it auto-advances (needs a captcha solver to complete).
                 if RELAY_DRIVE:
                     advanced = True
+                    _ensure_tg_relay()
                     if new_step:
                         print("[step filled — DRIVE IT FROM THE PHONE: tap Next/Submit + solve the "
                               "captcha at https://captcha.systeam.kz/ ]", flush=True)

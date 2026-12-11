@@ -40,6 +40,7 @@ _DISPLAY = ":98"
 _DISP = (1280, 900)              # display size, refreshed in serve()
 _SCR_TMP = "/tmp/jf_captcha_relay.png"
 _LOCK = asyncio.Lock()
+_TOKEN = None  # when set, the unauthenticated /cap/ path (X-Cap-Path header) requires ?k=<token>
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -54,6 +55,22 @@ def set_page(page, display: str = ":98", label: str = "captcha") -> None:
 def clear_page() -> None:
     global _PAGE
     _PAGE = None
+
+
+def set_token(t):
+    global _TOKEN
+    _TOKEN = (t or None)
+
+
+def _tok_ok(request) -> bool:
+    """The password-gated `/` path is unchanged (no X-Cap-Path header). The unauthenticated
+    `/cap/` nginx location sets X-Cap-Path=cap and MUST carry the matching one-time ?k= token."""
+    try:
+        if request.headers.get("x-cap-path") != "cap":
+            return True
+        return bool(_TOKEN) and request.query_params.get("k") == _TOKEN
+    except Exception:
+        return False
 
 
 # ---- real X display grab + input (scrot / xdotool) ----------------------------------------------
@@ -164,12 +181,12 @@ _HTML = """<!doctype html><html lang="ru"><head>
 const v=document.getElementById('v'), st=document.getElementById('st'),
       lab=document.getElementById('lab'), badge=document.getElementById('badge');
 let busy=false;
-function refresh(){ v.src='/frame?t='+Date.now(); }
+function refresh(){ v.src='frame?t='+Date.now()+'&k=__TOK__'; }
 v.addEventListener('load', ()=> setTimeout(refresh, 500));
 v.addEventListener('error', ()=> setTimeout(refresh, 1200));
 async function poll(){
   try{
-    const j = await (await fetch('/size',{cache:'no-store'})).json();
+    const j = await (await fetch('size?k=__TOK__',{cache:'no-store'})).json();
     lab.textContent = j.label || 'пульт';
     if(j.captcha){ badge.textContent='КАПЧА'; badge.className='cap'; }
     else { badge.textContent='форма'; badge.className=''; }
@@ -180,7 +197,7 @@ v.addEventListener('click', async (e)=>{
   if(busy) return; busy=true;
   const r=v.getBoundingClientRect();
   const x=(e.clientX-r.left)/r.width, y=(e.clientY-r.top)/r.height;
-  try{ await fetch('/click',{method:'POST',headers:{'Content-Type':'application/json'},
+  try{ await fetch('click?k=__TOK__',{method:'POST',headers:{'Content-Type':'application/json'},
        body:JSON.stringify({x,y})}); }catch(err){}
   busy=false; setTimeout(refresh, 180);
 });
@@ -189,12 +206,16 @@ poll(); setInterval(poll, 1500); refresh();
 
 
 @app.get("/", response_class=HTMLResponse)
-async def index():
-    return _HTML
+async def index(request: Request):
+    if not _tok_ok(request):
+        return HTMLResponse("forbidden", status_code=403)
+    return HTMLResponse(_HTML.replace("__TOK__", _TOKEN or ""))
 
 
 @app.get("/size")
-async def size():
+async def size(request: Request):
+    if not _tok_ok(request):
+        return JSONResponse({"err": "forbidden"}, status_code=403)
     dw, dh = _DISP
     cap = False
     if _PAGE is not None:
@@ -209,7 +230,9 @@ async def size():
 
 
 @app.get("/frame")
-async def frame():
+async def frame(request: Request):
+    if not _tok_ok(request):
+        return Response(_BLANK_PNG, media_type="image/png", status_code=403)
     """Live screenshot of the whole browser on the X display (real pixels via scrot)."""
     try:
         await _bring_to_front()
@@ -223,6 +246,8 @@ async def frame():
 async def click(req: Request):
     """Forward a tap as a REAL X click (xdotool) at the same display coordinate — the only input
     hCaptcha accepts. Normalised (x,y) → display px (the screenshot IS the display)."""
+    if not _tok_ok(req):
+        return JSONResponse({"ok": False, "err": "forbidden"}, status_code=403)
     try:
         d = await req.json()
         x = max(0.0, min(1.0, float(d.get("x", 0))))

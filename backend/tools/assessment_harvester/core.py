@@ -253,6 +253,12 @@ def _csr_scale_rank(o: str):
     if re.search(r"slightly disagree|somewhat disagree|^rarely\b|seldom|less than|less like me", t): return -1
     if re.search(r"^disagree\b|hardly ever|not very often", t): return -2
     if re.search(r"strongly disagree|completely disagree|^never\b|not at all|to no extent", t): return -3
+    # AMCAT AMPI numeric-MIDDLE scale: "Strongly Disagree / 2 / 3 / 4 / Strongly Agree" — the polarity is
+    # carried by the TEXT endpoints (already ranked ±3 above), so a bare interior digit is a neutral scale
+    # point. Returning 0 (not None) lets csr_pick RECOGNISE the whole set as an agreement scale and pick
+    # the favourable text endpoint, instead of bailing because the middles were unranked. Safe: a pure
+    # all-numeric MCQ is classified 'numerical' (ability) upstream and never reaches csr_pick/personality.
+    if re.fullmatch(r"[1-9]", t): return 0
     return None
 
 
@@ -903,6 +909,7 @@ async def harvest_one(url: str, mailbox: str, adapter, *, max_items: int = 320,
                 stale = 0
                 load_waits = 0             # extra patience budget for blank/loading transition pages
                 typing_seen: dict = {}     # churn guard: a typing sentence that won't advance
+                speaking_seen: dict = {}   # churn guard: a speaking prompt that won't advance
                 stall_skips = 0            # how many stuck items we've skipped past (bounded)
                 for step in range(max_items):
                     if await adapter.is_done(page):
@@ -984,6 +991,21 @@ async def harvest_one(url: str, mailbox: str, adapter, *, max_items: int = 320,
                     #      listen items are _walk_only (advanced but not banked; their content is captured
                     #      + transcribed by the ASR post-pass). ----
                     if item_type == "speaking":
+                        # churn guard (mirrors the typing branch): a persistent mic widget on an
+                        # INSTRUCTION / CONSENT page (e.g. "this session will be subject to session
+                        # monitoring") misclassifies as speaking — the fake mic "records" but the page
+                        # never advances, looping to max_items and burning the whole session. When the
+                        # SAME prompt keeps reappearing, click the real forward control instead of
+                        # re-speaking; bail if even that will not move it. Distinct speaking prompts
+                        # (normal Hallo/SVAR flow) never repeat, so they are unaffected.
+                        speaking_seen[q] = speaking_seen.get(q, 0) + 1
+                        if speaking_seen[q] >= 3 and await adapter.advance(page):
+                            await page.wait_for_timeout(600)
+                            continue
+                        if speaking_seen[q] > 8:
+                            res["status"] = "stuck"
+                            res["note"] = f"speaking churn on same prompt ({res['banked']} banked)"
+                            return
                         if not item.get("_walk_only"):
                             _bank(item, "speaking", False,
                                   {"text": None, "index": None, "value": "fake_audio_submitted", "source": "fake_device"},

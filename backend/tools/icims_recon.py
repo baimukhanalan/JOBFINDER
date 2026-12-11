@@ -374,6 +374,20 @@ async def _find_in_frames(page, make_locator, timeout: int = 40):
 _TG_CAPTCHA_SENT = [False]
 
 
+def _env_file_val(key: str):
+    """Read KEY=value straight from backend/.env (config.py uses extra=\"ignore\", so vars it
+    does not declare \u2014 CAPTCHA_BOT_TOKEN/CAPTCHA_CHAT_ID \u2014 reach neither settings nor os.environ)."""
+    try:
+        envp = os.path.join(REPO, "backend", ".env")
+        for line in open(envp, encoding="utf-8"):
+            line = line.strip()
+            if line.startswith(key + "="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'") or None
+    except Exception:
+        return None
+    return None
+
+
 def _send_tg_captcha(token: str) -> bool:
     """DM the owner a Telegram button opening the tokenised /cap/ relay (no password). Once per run.
     Uses TELEGRAM_BOT_TOKEN (the owner's @autocaptcherbot) — the IV bot can't reach the owner chat."""
@@ -381,14 +395,15 @@ def _send_tg_captcha(token: str) -> bool:
         return True
     try:
         import httpx as _httpx
-        tok = os.getenv("CAPTCHA_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
-        chat = os.getenv("CAPTCHA_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID")
-        try:
-            from backend.config import settings
-            tok = os.getenv("CAPTCHA_BOT_TOKEN") or getattr(settings, "telegram_bot_token", None) or tok
-            chat = os.getenv("CAPTCHA_CHAT_ID") or getattr(settings, "telegram_chat_id", None) or chat
-        except Exception:
-            pass
+        tok = _env_file_val("CAPTCHA_BOT_TOKEN") or os.getenv("CAPTCHA_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
+        chat = _env_file_val("CAPTCHA_CHAT_ID") or os.getenv("CAPTCHA_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID")
+        if not tok or not chat:
+            try:
+                from backend.config import settings
+                tok = tok or getattr(settings, "telegram_bot_token", None)
+                chat = chat or getattr(settings, "telegram_chat_id", None)
+            except Exception:
+                pass
         if not tok or not chat:
             return False
         url = f"https://captcha.systeam.kz/cap/?k={token}"

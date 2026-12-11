@@ -424,6 +424,30 @@ def _send_tg_captcha(token: str) -> bool:
         return False
 
 
+async def _step_has_captcha(page) -> bool:
+    """True when THIS step carries an hCaptcha (automated Next would spin it) — hand it to the
+    owner. False on plain steps (Questions/EEO) so the bot auto-advances them."""
+    try:
+        from backend.tools import captcha_relay as _cr
+        if await _cr.visible_popup(page):
+            return True
+    except Exception:
+        pass
+    try:
+        for fr in page.frames:
+            try:
+                n = await fr.evaluate(
+                    "()=>document.querySelectorAll('.h-captcha,[data-sitekey],"
+                    "textarea[name=\"h-captcha-response\"],iframe[src*=\"hcaptcha.com\"]').length")
+                if n and int(n) > 0:
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
+
+
 _RELAY_TOKEN = [None]
 
 
@@ -1625,6 +1649,12 @@ async def run(job_id: int, url: str | None = None, keep_minutes: int = 20, reuse
                         await page.wait_for_timeout(1500)
                         continue
                     print("[residence set — advancing THIS tick before re-fill can wipe it]", flush=True)
+                if ICIMS_TG_RELAY and await _step_has_captcha(page):
+                    _ensure_tg_relay()
+                    if new_step:
+                        print("[captcha step \u2014 handed to the owner via Telegram; the bot auto-does the rest]", flush=True)
+                    await page.wait_for_timeout(4000)
+                    continue
                 kind = await _advance(page, root)
                 advanced = True
                 if kind == "final":

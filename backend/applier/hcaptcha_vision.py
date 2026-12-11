@@ -132,41 +132,28 @@ def _real_click_enabled() -> bool:
 
 
 async def _real_click(page, px: float, py: float) -> bool:
-    """Real X click at a PAGE coordinate (viewport-relative). Maps page px -> :98 display px via the
-    window geometry (screenX/screenY + top chrome height, scaled by devicePixelRatio), brings the
-    automation browser to the front, then xdotool-clicks. Never raises."""
+    """Real X click at a PAGE coordinate (viewport-relative). Delegates to real_input, which RAISES
+    our X window above the other :98 Chromium windows (by title marker) before mapping page px -> :98
+    display px and xdotool-clicking — without the raise the click can land in a peer's window on the
+    shared display. Never raises."""
     try:
-        g = await page.evaluate(
-            "()=>({sx:window.screenX||0,sy:window.screenY||0,"
-            "ch:(window.outerHeight-window.innerHeight)||0,dpr:window.devicePixelRatio||1})")
-        dpr = g.get("dpr", 1) or 1
-        dx = round((g.get("sx", 0) + px) * dpr)
-        dy = round((g.get("sy", 0) + g.get("ch", 0) + py) * dpr)
-        from backend.tools import captcha_relay as _cr
-        try:
-            await page.bring_to_front()
-        except Exception:
-            pass
-        await asyncio.get_event_loop().run_in_executor(None, _cr._click_real, dx, dy)
-        return True
+        from backend.applier import real_input
+        return (await real_input.click_point(page, px, py)) is not None
     except Exception as e:
         logger.info("hcaptcha-vision: real-click err %s", str(e)[:90])
         return False
 
 
 async def _click_loc(page, loc, *, delay_lo: int = 40, delay_hi: int = 120) -> bool:
-    """Click the CENTRE of a locator with REAL X input (its bounding_box() is page coords, incl. the
-    nested-iframe offsets Playwright adds). Falls back to a synthetic Playwright click when real-click
-    is disabled or the box can't be measured. Never raises."""
+    """Click the CENTRE of a locator with REAL X input (window raised + target scrolled to centre,
+    its bounding_box() is page coords incl. the nested-iframe offsets Playwright adds). Falls back to
+    a synthetic Playwright click when real-click is disabled or the box can't be measured. Never raises."""
     import random
     try:
         if _real_click_enabled():
-            box = await loc.bounding_box()
-            if box and box.get("width") and box.get("height"):
-                cx = box["x"] + box["width"] / 2.0
-                cy = box["y"] + box["height"] / 2.0
-                if await _real_click(page, cx, cy):
-                    return True
+            from backend.applier import real_input
+            if (await real_input.click_loc(page, loc)) is not None:
+                return True
         await loc.click(timeout=4000, delay=random.randint(delay_lo, delay_hi))
         return True
     except Exception as exc:

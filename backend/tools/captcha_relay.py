@@ -139,8 +139,16 @@ async def _challenge_el(page):
             box = await el.bounding_box()
         except Exception:
             continue
-        if box and box["width"] > 200 and box["height"] > 200:
-            return el
+        if not (box and box["width"] > 200 and box["height"] > 200):
+            continue
+        # reject a ghost iframe hCaptcha parked off-screen (-10000px) but still 'visible'
+        try:
+            dw, dh = _DISP
+        except Exception:
+            dw, dh = 4000, 4000
+        if box["x"] < -80 or box["y"] < -80 or box["x"] > dw or box["y"] > dh:
+            continue
+        return el
     return None
 
 

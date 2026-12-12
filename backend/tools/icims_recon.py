@@ -458,10 +458,11 @@ def _ensure_tg_relay():
     try:
         import secrets as _secrets
         from backend.tools import captcha_relay as _cr
-        tok = _RELAY_TOKEN[0] or _secrets.token_urlsafe(16)
+        tok = _RELAY_TOKEN[0] or os.getenv("ICIMS_RELAY_TOKEN") or _secrets.token_urlsafe(16)
         _RELAY_TOKEN[0] = tok
         _cr.set_token(tok)
-        _send_tg_captcha(tok)
+        if os.getenv("ICIMS_RELAY_NO_TG", "0").strip().lower() not in ("1", "true", "yes", "on"):
+            _send_tg_captcha(tok)
     except Exception as e:
         print(f"[tg relay err {type(e).__name__}: {e}]"[:120], flush=True)
 
@@ -1446,7 +1447,7 @@ async def run(job_id: int, url: str | None = None, keep_minutes: int = 20, reuse
             from backend.tools import captcha_relay
             captcha_relay.set_page(page, display=os.environ.get("DISPLAY", ":98"),
                                    label=(row.get("company") or "Application"))
-            await captcha_relay.serve(9003)
+            await captcha_relay.serve(int(os.getenv("ICIMS_RELAY_PORT", "9003")))
             print("[captcha relay up -> https://captcha.systeam.kz/ ]", flush=True)
         except BaseException as e:
             print(f"[captcha relay not started: {type(e).__name__}: {e}]"[:160], flush=True)

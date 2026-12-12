@@ -66,7 +66,7 @@ for i in range(LANES):
 
 def _ensure_xvfb(disp):
     if not os.path.exists(f"/tmp/.X11-unix/X{disp[1:]}"):
-        subprocess.Popen(["Xvfb", disp, "-screen", "0", "1280x900x24", "-nolisten", "tcp"],
+        subprocess.Popen(["Xvfb", disp, "-screen", "0", os.getenv("TP_SCREEN", "860x1320x24"), "-nolisten", "tcp"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(2)
 

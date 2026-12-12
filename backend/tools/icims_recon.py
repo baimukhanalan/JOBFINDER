@@ -1471,6 +1471,7 @@ async def run(job_id: int, url: str | None = None, keep_minutes: int = 20, reuse
             captcha_relay.set_page(page, display=os.environ.get("DISPLAY", ":98"),
                                    label=(row.get("company") or "Application"))
             await captcha_relay.serve(int(os.getenv("ICIMS_RELAY_PORT", "9003")))
+            _ensure_tg_relay()   # arm the ?k= token NOW so the phone page never 403s between captchas
             print("[captcha relay up -> https://captcha.systeam.kz/ ]", flush=True)
         except BaseException as e:
             print(f"[captcha relay not started: {type(e).__name__}: {e}]"[:160], flush=True)

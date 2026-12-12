@@ -213,26 +213,24 @@ _HTML = """<!doctype html><html lang="ru"><head>
 <title>Капча · пульт</title>
 <style>
   :root{color-scheme:dark}
-  *{box-sizing:border-box}
-  body{margin:0;background:#0c1116;color:#e6edf3;font:14px/1.4 -apple-system,Segoe UI,Roboto,sans-serif;
-       display:flex;flex-direction:column;min-height:100vh}
-  header{padding:8px 12px;background:#0c47c2;color:#fff;display:flex;align-items:center;gap:9px}
-  header b{font-weight:700}
-  #st{margin-left:auto;font-size:12px;opacity:.95}
-  #badge{font-size:12px;padding:2px 8px;border-radius:20px;background:#1f6feb}
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%;background:#000;color:#e6edf3;overflow:hidden;
+     font:13px/1.3 -apple-system,Segoe UI,Roboto,sans-serif}
+  #bar{position:fixed;top:0;left:0;right:0;height:30px;z-index:5;background:#0c47c2;color:#fff;
+     display:flex;align-items:center;gap:8px;padding:0 10px;white-space:nowrap;overflow:hidden}
+  #bar b{font-weight:700;flex:0 0 auto}
+  #lab{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+  #st{margin-left:auto;font-size:11px;opacity:.9}
+  #badge{font-size:11px;padding:2px 8px;border-radius:20px;background:#1f6feb}
   #badge.cap{background:#d1242f}
-  .wrap{flex:1;display:flex;flex-direction:column;align-items:center;padding:6px;gap:6px}
-  /* touch-action:none so a finger DRAG on the puzzle is forwarded as a real drag, not a page scroll */
-  #v{width:100%;max-width:900px;border:1px solid #223;border-radius:8px;background:#000;
-     touch-action:none;display:block;-webkit-user-select:none;user-select:none}
-  .hint{font-size:12.5px;color:#9fb0c0;text-align:center;padding:2px 12px 10px;max-width:680px}
+  /* fill the whole screen; object-fit:contain keeps the ENTIRE captcha visible + as big as fits,
+     norm() maps a tap past the letterbox. touch-action:none -> a drag is a real drag, not scroll */
+  #v{position:fixed;top:30px;left:0;width:100vw;height:calc(100vh - 30px);height:calc(100dvh - 30px);
+     object-fit:contain;background:#000;touch-action:none;display:block;
+     -webkit-user-select:none;user-select:none}
 </style></head><body>
-<header><b>JF</b> <span id="lab">пульт</span> <span id="badge">…</span><span id="st">…</span></header>
-<div class="wrap">
-  <img id="v" alt="browser" draggable="false">
-  <div class="hint">Тапай прямо по экрану — это реальные клики в браузере на сервере. Плитки капчи
-     тапай; если пазл надо ПЕРЕТАЩИТЬ — веди пальцем, не отрывая. Сам жми «Next»/«Submit».</div>
-</div>
+<div id="bar"><b>JF</b> <span id="lab">пульт</span> <span id="badge">…</span> <span id="st">…</span></div>
+<img id="v" alt="" draggable="false">
 <script>
 const v=document.getElementById('v'), st=document.getElementById('st'),
       lab=document.getElementById('lab'), badge=document.getElementById('badge');
@@ -241,8 +239,11 @@ function refresh(){ v.src='frame?t='+Date.now()+'&k=__TOK__'; }
 v.addEventListener('load', ()=> setTimeout(refresh, 450));
 v.addEventListener('error', ()=> setTimeout(refresh, 1200));
 function norm(e){ const r=v.getBoundingClientRect();
-  return {x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),
-          y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))}; }
+  const nw=v.naturalWidth||1, nh=v.naturalHeight||1;
+  const sc=Math.min(r.width/nw, r.height/nh), dw=nw*sc, dh=nh*sc;
+  const ox=(r.width-dw)/2, oy=(r.height-dh)/2;
+  return {x:Math.max(0,Math.min(1,(e.clientX-r.left-ox)/dw)),
+          y:Math.max(0,Math.min(1,(e.clientY-r.top-oy)/dh))}; }
 /* strict ORDER: down -> move... -> up must reach the server in sequence (concurrent POSTs could
    deliver up before down and no click/drag would register) — chain every send. */
 let _chain=Promise.resolve();

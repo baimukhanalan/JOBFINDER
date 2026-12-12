@@ -449,6 +449,29 @@ async def _step_has_captcha(page) -> bool:
 
 
 _RELAY_TOKEN = [None]
+_RELAY_LANE = os.getenv("ICIMS_RELAY_LANE")
+_READY_DIR = os.path.join(REPO, "logs", "tp_relay_ready")
+
+
+def _announce_waiting(on):
+    """Tell the batch controller THIS lane is parked at the register captcha (needs a human).
+    Presence of logs/tp_relay_ready/<lane> == this lane needs a human NOW."""
+    if not _RELAY_LANE:
+        return
+    try:
+        os.makedirs(_READY_DIR, exist_ok=True)
+        f = os.path.join(_READY_DIR, _RELAY_LANE)
+        if on:
+            if not os.path.exists(f):
+                open(f, "w").write(str(int(time.time())))
+        elif os.path.exists(f):
+            os.remove(f)
+    except Exception:
+        pass
+
+
+import atexit as _atexit
+_atexit.register(lambda: _announce_waiting(False))
 
 
 def _ensure_tg_relay():
@@ -1683,7 +1706,9 @@ async def run(job_id: int, url: str | None = None, keep_minutes: int = 20, reuse
                         await page.wait_for_timeout(1500)
                         continue
                     print("[residence set — advancing THIS tick before re-fill can wipe it]", flush=True)
-                if ICIMS_TG_RELAY and await _step_has_captcha(page):
+                _cap_step = bool(ICIMS_TG_RELAY and await _step_has_captcha(page))
+                _announce_waiting(_cap_step)
+                if _cap_step:
                     _ensure_tg_relay()
                     challenge_up = False
                     try:

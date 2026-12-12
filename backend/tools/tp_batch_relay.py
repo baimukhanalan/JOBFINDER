@@ -26,6 +26,7 @@ IDLE_STOP = int(os.getenv("TP_IDLE_STOP", "45")) * 60  # stop whole cycle after 
 BASE_DISP = 81
 BASE_PORT = int(os.getenv("TP_BASE_PORT", "9201"))
 CAP_HOST = "https://captcha.systeam.kz"
+READY_DIR = os.path.join(REPO, "logs", "tp_relay_ready")
 
 
 def _envval(k):
@@ -84,9 +85,14 @@ def start_lane(L):
             os.remove(os.path.join(pdir, f))
         except OSError:
             pass
+    try:
+        os.remove(os.path.join(READY_DIR, str(L["i"])))  # clear a stale wait flag from a prior run
+    except OSError:
+        pass
     env = dict(os.environ)
     env.update({"DISPLAY": L["disp"], "ICIMS_TG_RELAY": "1", "ICIMS_RELAY_NO_TG": "1",
                 "ICIMS_RELAY_PORT": str(L["port"]), "ICIMS_RELAY_TOKEN": L["token"],
+                "ICIMS_RELAY_LANE": str(L["i"]),
                 "ICIMS_PROFILE_DIR": pdir, "ICIMS_VISION_SOLVE": "0", "ICIMS_HUMANIZE": "1",
                 "PYTHONPATH": REPO})
     log = open(os.path.join(REPO, "logs", f"tp_lane{L['i']}.log"), "a")
@@ -97,11 +103,8 @@ def start_lane(L):
 
 
 def poll_cap(L):
-    try:
-        r = httpx.get(f"http://127.0.0.1:{L['port']}/size", timeout=4)
-        return bool(r.json().get("captcha"))
-    except Exception:
-        return L["cap"]
+    # the drive touches logs/tp_relay_ready/<lane> while it is parked at the register captcha
+    return os.path.exists(os.path.join(READY_DIR, str(L["i"])))
 
 
 def cap_url(L):
@@ -135,19 +138,24 @@ def refresh_batch():
     sig = tuple(L["i"] for L in ups)
     if sig == _last_sig[0]:
         return
+    grew = len(sig) > len(_last_sig[0] or ())
     _last_sig[0] = sig
     if not ups:
-        _del(_batch_msg)
+        if _batch_msg[0]:
+            tg("editMessageText", chat_id=int(CHAT), message_id=_batch_msg[0],
+               text="✅ Эти капчи прошли. Жду новые — пришлю кнопку, как появятся.")
         _del(_remind_msg)
-        if any(L["solved"] for L in LANESL):
-            tg("sendMessage", chat_id=int(CHAT), text="✅ Пачка решена — гружу следующие капчи…")
         return
-    _del(_batch_msg)
-    _del(_remind_msg)
-    txt = (f"🚨 СРОЧНО: пройди капчу ({len(ups)} шт). Живут ~10 мин — тапай прямо по экрану, "
+    txt = (f"🚨 СРОЧНО: пройди капчу ({len(ups)} шт). Тапай прямо по экрану — "
            f"бот сам жмёт Next/Submit за тебя.")
-    r = tg("sendMessage", chat_id=int(CHAT), text=txt, reply_markup=_kb(ups))
-    _batch_msg[0] = (r.get("result") or {}).get("message_id")
+    kb = _kb(ups)
+    if _batch_msg[0]:
+        tg("editMessageText", chat_id=int(CHAT), message_id=_batch_msg[0], text=txt, reply_markup=kb)
+    else:
+        r = tg("sendMessage", chat_id=int(CHAT), text=txt, reply_markup=kb)
+        _batch_msg[0] = (r.get("result") or {}).get("message_id")
+    if grew:
+        send_remind()
     _last_remind[0] = time.time()
 
 
@@ -175,14 +183,17 @@ def poll_updates():
             for L in LANESL:
                 if L["proc"] is None or L["proc"].poll() is not None:
                     start_lane(L)
+                    time.sleep(float(os.getenv("TP_STAGGER", "5")))
             print("[batch] owner pressed DONE -> topped up idle lanes", flush=True)
 
 
 def main():
     tg("sendMessage", chat_id=int(CHAT),
        text=f"🚀 Поднял пачку TP на {LANES} линии. Сейчас прилетят капчи — решай, остальное бот делает сам.")
+    stagger = float(os.getenv("TP_STAGGER", "5"))
     for L in LANESL:
         start_lane(L)
+        time.sleep(stagger)
     last_solve = time.time()
     while True:
         now = time.time()

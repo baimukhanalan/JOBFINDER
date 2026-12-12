@@ -150,6 +150,54 @@ async def visible_popup(page):
     return await _challenge_el(page)
 
 
+# ---- crop-to-challenge + pointer mapping --------------------------------------------------------
+# When a challenge is up we show ONLY the challenge iframe (captured with Playwright's element
+# screenshot — exact pixels, no fragile scrot+offset maths) so the WHOLE puzzle (picture, options,
+# Verify/Skip) fills the phone; taps + DRAGS map back into that element via xdotool (real X input,
+# the only thing hCaptcha accepts). _CHAL holds the element's live viewport box + window geometry.
+_CHAL = [None]
+
+
+async def _challenge_meta(page):
+    el = await _challenge_el(page)
+    if el is None:
+        return None, None
+    try:
+        box = await el.bounding_box()
+        g = await page.evaluate(
+            "()=>({sx:window.screenX||0,sy:window.screenY||0,"
+            "ch:(window.outerHeight-window.innerHeight)||0,dpr:window.devicePixelRatio||1})")
+    except Exception:
+        return None, None
+    if not box:
+        return None, None
+    return el, {"vx": box["x"], "vy": box["y"], "vw": box["width"], "vh": box["height"],
+                "sx": g.get("sx", 0), "sy": g.get("sy", 0), "ch": g.get("ch", 0),
+                "dpr": g.get("dpr", 1) or 1}
+
+
+def _disp_point(meta, nx, ny):
+    """Normalised (0..1) point INSIDE the challenge image -> absolute display px."""
+    vx = meta["vx"] + nx * meta["vw"]
+    vy = meta["vy"] + ny * meta["vh"]
+    dx = (meta["sx"] + vx) * meta["dpr"]
+    dy = (meta["sy"] + meta["ch"] + vy) * meta["dpr"]
+    return round(dx), round(dy)
+
+
+def _pointer_real(action, x, y):
+    """A tap is down+up at one spot; a drag is down, moves, up — real X input via xdotool. The X
+    server keeps the button state between invocations, so a streamed down/move/up is a real drag."""
+    if action == "down":
+        argv = ["xdotool", "mousemove", "--sync", str(int(x)), str(int(y)), "mousedown", "1"]
+    elif action == "up":
+        argv = ["xdotool", "mousemove", "--sync", str(int(x)), str(int(y)), "mouseup", "1"]
+    else:  # move
+        argv = ["xdotool", "mousemove", "--sync", str(int(x)), str(int(y))]
+    subprocess.run(argv, env=_env(), timeout=6, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, check=False)
+
+
 # ---- mobile page --------------------------------------------------------------------------------
 _HTML = """<!doctype html><html lang="ru"><head>
 <meta charset="utf-8">
@@ -160,30 +208,39 @@ _HTML = """<!doctype html><html lang="ru"><head>
   *{box-sizing:border-box}
   body{margin:0;background:#0c1116;color:#e6edf3;font:14px/1.4 -apple-system,Segoe UI,Roboto,sans-serif;
        display:flex;flex-direction:column;min-height:100vh}
-  header{padding:9px 12px;background:#0c47c2;color:#fff;display:flex;align-items:center;gap:9px;
-         position:sticky;top:0;z-index:5}
+  header{padding:8px 12px;background:#0c47c2;color:#fff;display:flex;align-items:center;gap:9px}
   header b{font-weight:700}
   #st{margin-left:auto;font-size:12px;opacity:.95}
   #badge{font-size:12px;padding:2px 8px;border-radius:20px;background:#1f6feb}
   #badge.cap{background:#d1242f}
   .wrap{flex:1;display:flex;flex-direction:column;align-items:center;padding:6px;gap:6px}
-  #v{width:100%;max-width:1280px;border:1px solid #223;border-radius:8px;background:#000;
-     touch-action:manipulation;display:block}
+  /* touch-action:none so a finger DRAG on the puzzle is forwarded as a real drag, not a page scroll */
+  #v{width:100%;max-width:900px;border:1px solid #223;border-radius:8px;background:#000;
+     touch-action:none;display:block;-webkit-user-select:none;user-select:none}
   .hint{font-size:12.5px;color:#9fb0c0;text-align:center;padding:2px 12px 10px;max-width:680px}
 </style></head><body>
 <header><b>JF</b> <span id="lab">пульт</span> <span id="badge">…</span><span id="st">…</span></header>
 <div class="wrap">
-  <img id="v" alt="browser">
-  <div class="hint">Тапай прямо по экрану — это реальные клики в браузере на сервере.
-     Сам жми «Next»/«Submit», решай капчу как обычно. Пальцами можно зумить.</div>
+  <img id="v" alt="browser" draggable="false">
+  <div class="hint">Тапай прямо по экрану — это реальные клики в браузере на сервере. Плитки капчи
+     тапай; если пазл надо ПЕРЕТАЩИТЬ — веди пальцем, не отрывая. Сам жми «Next»/«Submit».</div>
 </div>
 <script>
 const v=document.getElementById('v'), st=document.getElementById('st'),
       lab=document.getElementById('lab'), badge=document.getElementById('badge');
-let busy=false;
+let down=false, lastMove=0, moved=false;
 function refresh(){ v.src='frame?t='+Date.now()+'&k=__TOK__'; }
-v.addEventListener('load', ()=> setTimeout(refresh, 500));
+v.addEventListener('load', ()=> setTimeout(refresh, 450));
 v.addEventListener('error', ()=> setTimeout(refresh, 1200));
+function norm(e){ const r=v.getBoundingClientRect();
+  return {x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),
+          y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))}; }
+/* strict ORDER: down -> move... -> up must reach the server in sequence (concurrent POSTs could
+   deliver up before down and no click/drag would register) — chain every send. */
+let _chain=Promise.resolve();
+function pt(action,p){ _chain=_chain.then(()=> fetch('pointer?k=__TOK__',{method:'POST',
+  headers:{'Content-Type':'application/json'},body:JSON.stringify({action,x:p.x,y:p.y})}).catch(()=>{}));
+  return _chain; }
 async function poll(){
   try{
     const j = await (await fetch('size?k=__TOK__',{cache:'no-store'})).json();
@@ -193,14 +250,13 @@ async function poll(){
     st.textContent = j.w ? (j.w+'×'+j.h) : 'офлайн';
   }catch(e){ st.textContent='офлайн'; }
 }
-v.addEventListener('click', async (e)=>{
-  if(busy) return; busy=true;
-  const r=v.getBoundingClientRect();
-  const x=(e.clientX-r.left)/r.width, y=(e.clientY-r.top)/r.height;
-  try{ await fetch('click?k=__TOK__',{method:'POST',headers:{'Content-Type':'application/json'},
-       body:JSON.stringify({x,y})}); }catch(err){}
-  busy=false; setTimeout(refresh, 180);
-});
+v.addEventListener('pointerdown', async e=>{ e.preventDefault(); down=true; moved=false;
+  try{ v.setPointerCapture(e.pointerId); }catch(_){} await pt('down', norm(e)); });
+v.addEventListener('pointermove', async e=>{ if(!down) return; const now=Date.now();
+  if(now-lastMove<45) return; lastMove=now; moved=true; await pt('move', norm(e)); });
+v.addEventListener('pointerup', async e=>{ if(!down) return; down=false;
+  await pt('up', norm(e)); setTimeout(refresh, 220); });
+v.addEventListener('pointercancel', async e=>{ if(!down) return; down=false; await pt('up', norm(e)); });
 poll(); setInterval(poll, 1500); refresh();
 </script></body></html>"""
 
@@ -231,21 +287,63 @@ async def size(request: Request):
 
 @app.get("/frame")
 async def frame(request: Request):
+    """When a challenge is up, return a Playwright element screenshot of JUST the challenge iframe
+    (whole puzzle + options + Verify fill the phone); otherwise the whole browser via scrot."""
     if not _tok_ok(request):
         return Response(_BLANK_PNG, media_type="image/png", status_code=403)
-    """Live screenshot of the whole browser on the X display (real pixels via scrot)."""
     try:
         await _bring_to_front()
+        el = meta = None
+        if _PAGE is not None:
+            try:
+                async with _LOCK:
+                    el, meta = await _challenge_meta(_PAGE)
+            except Exception:
+                el = meta = None
+        _CHAL[0] = meta
+        if el is not None:
+            try:
+                png = await el.screenshot(timeout=4000)
+                return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})
+            except Exception:
+                pass
         png = await asyncio.get_event_loop().run_in_executor(None, _grab_png)
         return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})
     except Exception:
         return Response(_BLANK_PNG, media_type="image/png", headers={"Cache-Control": "no-store"})
 
 
+@app.post("/pointer")
+async def pointer(req: Request):
+    """Forward a tap or DRAG as REAL X input (xdotool) — the only input hCaptcha accepts. When a
+    challenge is up, (x,y) is normalised INSIDE the challenge image and mapped back to display px;
+    otherwise it is normalised over the whole display (so the user can still tap Next on the form)."""
+    if not _tok_ok(req):
+        return JSONResponse({"ok": False, "err": "forbidden"}, status_code=403)
+    try:
+        d = await req.json()
+        action = str(d.get("action", "down"))
+        x = max(0.0, min(1.0, float(d.get("x", 0))))
+        y = max(0.0, min(1.0, float(d.get("y", 0))))
+    except Exception:
+        return JSONResponse({"ok": False, "err": "bad json"})
+    meta = _CHAL[0]
+    try:
+        await _bring_to_front()
+        if meta:
+            dx, dy = _disp_point(meta, x, y)
+        else:
+            dw, dh = _DISP
+            dx, dy = round(x * dw), round(y * dh)
+        await asyncio.get_event_loop().run_in_executor(None, _pointer_real, action, dx, dy)
+        return JSONResponse({"ok": True})
+    except Exception as e:
+        return JSONResponse({"ok": False, "err": f"{type(e).__name__}: {e}"[:80]})
+
+
 @app.post("/click")
 async def click(req: Request):
-    """Forward a tap as a REAL X click (xdotool) at the same display coordinate — the only input
-    hCaptcha accepts. Normalised (x,y) → display px (the screenshot IS the display)."""
+    """Back-compat tap (down+up) — kept for any old client; new page uses /pointer."""
     if not _tok_ok(req):
         return JSONResponse({"ok": False, "err": "forbidden"}, status_code=403)
     try:
@@ -254,10 +352,15 @@ async def click(req: Request):
         y = max(0.0, min(1.0, float(d.get("y", 0))))
     except Exception:
         return JSONResponse({"ok": False, "err": "bad json"})
-    dw, dh = _DISP
+    meta = _CHAL[0]
     try:
         await _bring_to_front()
-        await asyncio.get_event_loop().run_in_executor(None, _click_real, round(x * dw), round(y * dh))
+        if meta:
+            dx, dy = _disp_point(meta, x, y)
+        else:
+            dw, dh = _DISP
+            dx, dy = round(x * dw), round(y * dh)
+        await asyncio.get_event_loop().run_in_executor(None, _click_real, dx, dy)
         return JSONResponse({"ok": True})
     except Exception as e:
         return JSONResponse({"ok": False, "err": f"{type(e).__name__}: {e}"[:80]})

@@ -125,6 +125,11 @@ _batch_msg = [None]
 _remind_msg = [None]
 _last_remind = [0.0]
 _last_sig = [None]
+_last_solve = [0.0]
+
+
+def _done_kb():
+    return {"inline_keyboard": [[{"text": "✅ Давай ещё десятку", "callback_data": "more"}]]}
 
 
 def _del(mref):
@@ -143,7 +148,8 @@ def refresh_batch():
     if not ups:
         if _batch_msg[0]:
             tg("editMessageText", chat_id=int(CHAT), message_id=_batch_msg[0],
-               text="✅ Эти капчи прошли. Жду новые — пришлю кнопку, как появятся.")
+               text="✅ Пачка пройдена. Жми кнопку — подгружу следующую десятку.",
+               reply_markup=_done_kb())
         _del(_remind_msg)
         return
     txt = (f"🚨 СРОЧНО: пройди капчу ({len(ups)} шт). Тапай прямо по экрану — "
@@ -180,47 +186,57 @@ def poll_updates():
         cq = u.get("callback_query")
         if cq and (cq.get("data") == "more"):
             tg("answerCallbackQuery", callback_query_id=cq["id"], text="🔄 Гружу ещё…")
+            n = 0
             for L in LANESL:
                 if L["proc"] is None or L["proc"].poll() is not None:
                     start_lane(L)
+                    n += 1
                     time.sleep(float(os.getenv("TP_STAGGER", "5")))
-            print("[batch] owner pressed DONE -> topped up idle lanes", flush=True)
+            _batch_msg[0] = None
+            _last_sig[0] = None
+            _last_solve[0] = time.time()
+            tg("sendMessage", chat_id=int(CHAT), text=f"🚀 Гружу следующую пачку ({n}). Лови капчи.")
+            print(f"[batch] owner pressed DONE -> started {n} new lanes", flush=True)
 
 
 def main():
     tg("sendMessage", chat_id=int(CHAT),
-       text=f"🚀 Поднял пачку TP на {LANES} линии. Сейчас прилетят капчи — решай, остальное бот делает сам.")
+       text=(f"🚀 Поднял пачку TP на {LANES} линий. Лови капчи — решай, остальное бот делает сам. "
+             f"Новая пачка — ТОЛЬКО по кнопке «✅ Давай ещё десятку»."))
     stagger = float(os.getenv("TP_STAGGER", "5"))
     for L in LANESL:
         start_lane(L)
         time.sleep(stagger)
-    last_solve = time.time()
+    _last_solve[0] = time.time()
     while True:
         now = time.time()
         newly = cleared = 0
         for L in LANESL:
-            if L["proc"] is None or L["proc"].poll() is not None:
+            alive = L["proc"] is not None and L["proc"].poll() is None
+            if alive:
+                c = poll_cap(L)
+                if c and not L["cap"]:
+                    L["cap"] = True
+                    newly += 1
+                elif not c and L["cap"]:
+                    L["cap"] = False
+                    cleared += 1
+                    L["solved"] += 1
+                    _last_solve[0] = now
+            else:
+                # finished/idle: DO NOT auto-start — next batch ONLY on the "давай ещё" button
                 if L["cap"]:
                     L["cap"] = False
-                start_lane(L)
-                continue
-            c = poll_cap(L)
-            if c and not L["cap"]:
-                L["cap"] = True
-                newly += 1
-            elif not c and L["cap"]:
-                L["cap"] = False
-                cleared += 1
-                L["solved"] += 1
-                last_solve = now
+                    cleared += 1
+                    _last_solve[0] = now
         if newly or cleared:
             refresh_batch()
         if up_lanes() and now - _last_remind[0] > REMIND:
             send_remind()
         poll_updates()
-        if now - last_solve > IDLE_STOP and not up_lanes():
+        if now - _last_solve[0] > IDLE_STOP and not up_lanes():
             tg("sendMessage", chat_id=int(CHAT),
-               text=f"⏸ {IDLE_STOP // 60} мин без решённых капч — цикл остановил. Напиши «давай капчи» — подниму заново.")
+               text=f"⏸ {IDLE_STOP // 60} мин тишины — цикл остановил. Напиши «давай капчи» — подниму заново.")
             print("[batch] idle-stop", flush=True)
             break
         time.sleep(5)

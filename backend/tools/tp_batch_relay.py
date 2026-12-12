@@ -224,11 +224,14 @@ def main():
                     L["solved"] += 1
                     _last_solve[0] = now
             else:
-                # finished/idle: DO NOT auto-start — next batch ONLY on the "давай ещё" button
+                # finished (captcha passed invisibly / posting dead / wizard done): respawn onto
+                # the next job so the relay port stays LIVE and the phone button is never dead.
                 if L["cap"]:
                     L["cap"] = False
                     cleared += 1
-                    _last_solve[0] = now
+                _last_solve[0] = now
+                start_lane(L)
+                time.sleep(float(os.getenv("TP_RESPAWN_GAP", "2")))
         if newly or cleared:
             refresh_batch()
         if up_lanes() and now - _last_remind[0] > REMIND:
